@@ -1,3 +1,4 @@
 -std=c99
 -I../../src/iop
 -fopenmp
+-D_POSIX_C_SOURCE=200809L

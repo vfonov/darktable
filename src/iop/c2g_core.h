@@ -153,3 +153,31 @@ C2G_INLINE void c2g_lab_to_din99(const float lab[3], float din[3])
   din[1] = e * scale;
   din[2] = f * scale;
 }
+
+/* ------------------------------------------------------------------------ */
+/* Buffer helpers. `stride` is the number of floats per pixel (3 or 4).      */
+/* ------------------------------------------------------------------------ */
+
+C2G_INLINE void c2g_luminance_buf(const c2g_colorspace_t *cs, const float *rgb, const int stride,
+                                  const size_t npix, float *Y)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < npix; k++) Y[k] = c2g_luminance(cs, rgb + k * stride);
+}
+
+/* Write the final gray into channels 0..2 of `out` (other channels untouched).
+ * gray and Y are linear; strength blends Y (0) -> gray (1). */
+C2G_INLINE void c2g_output_gray(float *out, const int stride, const size_t npix, const float *gray,
+                                const float *Y, const float strength)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < npix; k++)
+  {
+    const float g = Y[k] + strength * (gray[k] - Y[k]);
+    out[k * stride + 0] = out[k * stride + 1] = out[k * stride + 2] = g;
+  }
+}

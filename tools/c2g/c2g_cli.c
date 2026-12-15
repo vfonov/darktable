@@ -1,0 +1,202 @@
+/*
+ * c2g_cli: standalone driver for src/iop/c2g_core.h.
+ *
+ *   c2g_cli --method none|luminance|... [options] in.tif out.tif
+ *
+ * Input: 8/16-bit integer TIFF (assumed sRGB-encoded) or 32-bit float TIFF
+ * (assumed linear), 1-4 samples per pixel; primaries are linear sRGB/Rec.709.
+ * Output: 32-bit float linear RGB TIFF, or 16-bit sRGB-encoded with --out16.
+ *
+ * Copyright (C) 2026 darktable developers. GPL-3.0-or-later.
+ */
+#include "c2g_core.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <tiffio.h>
+
+typedef enum { XFER_AUTO, XFER_LINEAR, XFER_SRGB } transfer_t;
+
+typedef struct image_t
+{
+  int width, height;
+  float *rgb; /* 3 floats per pixel, linear */
+} image_t;
+
+static void die(const char *msg, const char *arg)
+{
+  fprintf(stderr, "c2g_cli: %s%s%s\n", msg, arg ? ": " : "", arg ? arg : "");
+  exit(2);
+}
+
+static int read_tiff(const char *path, transfer_t xfer, image_t *img)
+{
+  TIFF *tif = TIFFOpen(path, "r");
+  if(!tif) return -1;
+  uint32_t w = 0, h = 0;
+  uint16_t spp = 1, bps = 8, fmt = SAMPLEFORMAT_UINT, planar = PLANARCONFIG_CONTIG;
+  TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
+  TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+  TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+  TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps);
+  TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLEFORMAT, &fmt);
+  TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
+  if(planar != PLANARCONFIG_CONTIG || spp < 1 || spp > 4) { TIFFClose(tif); return -2; }
+  const int is_float = (fmt == SAMPLEFORMAT_IEEEFP && bps == 32);
+  if(!is_float && bps != 8 && bps != 16) { TIFFClose(tif); return -3; }
+  const int srgb = xfer == XFER_SRGB || (xfer == XFER_AUTO && !is_float);
+
+  img->width = (int)w;
+  img->height = (int)h;
+  img->rgb = malloc(sizeof(float) * 3 * (size_t)w * h);
+  void *line = _TIFFmalloc(TIFFScanlineSize(tif));
+  for(uint32_t y = 0; y < h; y++)
+  {
+    if(TIFFReadScanline(tif, line, y, 0) < 0) { _TIFFfree(line); TIFFClose(tif); return -4; }
+    for(uint32_t x = 0; x < w; x++)
+    {
+      float px[4];
+      for(int c = 0; c < spp; c++)
+      {
+        const size_t i = (size_t)x * spp + c;
+        if(is_float) px[c] = ((float *)line)[i];
+        else if(bps == 16) px[c] = ((uint16_t *)line)[i] / 65535.0f;
+        else px[c] = ((uint8_t *)line)[i] / 255.0f;
+      }
+      float *o = img->rgb + 3 * ((size_t)y * w + x);
+      for(int c = 0; c < 3; c++)
+      {
+        const float v = spp >= 3 ? px[c] : px[0]; /* gray (+alpha) -> replicate */
+        o[c] = srgb ? c2g_srgb_eotf(v) : v;
+      }
+    }
+  }
+  _TIFFfree(line);
+  TIFFClose(tif);
+  return 0;
+}
+
+static int write_tiff(const char *path, const image_t *img, int out16)
+{
+  TIFF *tif = TIFFOpen(path, "w");
+  if(!tif) return -1;
+  const int w = img->width, h = img->height;
+  TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, w);
+  TIFFSetField(tif, TIFFTAG_IMAGELENGTH, h);
+  TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
+  TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, out16 ? 16 : 32);
+  TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, out16 ? SAMPLEFORMAT_UINT : SAMPLEFORMAT_IEEEFP);
+  TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+  TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+  TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 16);
+  TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
+  void *line = _TIFFmalloc((tmsize_t)w * 3 * (out16 ? 2 : 4));
+  for(int y = 0; y < h; y++)
+  {
+    const float *in = img->rgb + 3 * (size_t)y * w;
+    for(int i = 0; i < 3 * w; i++)
+    {
+      if(out16)
+      {
+        float v = c2g_srgb_oetf(in[i]);
+        v = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+        ((uint16_t *)line)[i] = (uint16_t)(v * 65535.0f + 0.5f);
+      }
+      else
+        ((float *)line)[i] = in[i];
+    }
+    if(TIFFWriteScanline(tif, line, y, 0) < 0) { _TIFFfree(line); TIFFClose(tif); return -2; }
+  }
+  _TIFFfree(line);
+  TIFFClose(tif);
+  return 0;
+}
+
+static double now_ms(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
+}
+
+static void usage(void)
+{
+  fprintf(stderr,
+          "usage: c2g_cli --method none|luminance [options] in.tif out.tif\n"
+          "  --strength S         blend luminance (0) -> method (1), default 1\n"
+          "  --encoding E         linear|perceptual, default perceptual\n"
+          "  --input-transfer T   auto|linear|srgb (auto: float=linear, int=srgb)\n"
+          "  --out16              write 16-bit sRGB-encoded instead of float linear\n"
+          "  --time               print time_ms=<processing time>\n");
+}
+
+int main(int argc, char **argv)
+{
+  const char *method = NULL, *in_path = NULL, *out_path = NULL;
+  float strength = 1.0f;
+  int encoding = 1, out16 = 0, show_time = 0;
+  transfer_t xfer = XFER_AUTO;
+
+  for(int i = 1; i < argc; i++)
+  {
+    const char *a = argv[i];
+#define NEXT() (i + 1 < argc ? argv[++i] : (die("missing value for", a), (char *)NULL))
+    if(!strcmp(a, "--method")) method = NEXT();
+    else if(!strcmp(a, "--strength")) strength = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--encoding"))
+    {
+      const char *v = NEXT();
+      if(!strcmp(v, "linear")) encoding = 0;
+      else if(!strcmp(v, "perceptual")) encoding = 1;
+      else die("unknown encoding", v);
+    }
+    else if(!strcmp(a, "--input-transfer"))
+    {
+      const char *v = NEXT();
+      xfer = !strcmp(v, "linear") ? XFER_LINEAR : !strcmp(v, "srgb") ? XFER_SRGB : XFER_AUTO;
+    }
+    else if(!strcmp(a, "--out16")) out16 = 1;
+    else if(!strcmp(a, "--time")) show_time = 1;
+    else if(!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
+    else if(a[0] == '-' && a[1] == '-') die("unknown option", a);
+    else if(!in_path) in_path = a;
+    else if(!out_path) out_path = a;
+    else die("too many arguments", a);
+#undef NEXT
+  }
+  if(!method || !in_path || !out_path) { usage(); return 2; }
+  (void)encoding;
+
+  image_t img = { 0 };
+  if(read_tiff(in_path, xfer, &img)) die("cannot read TIFF", in_path);
+  const size_t npix = (size_t)img.width * img.height;
+  c2g_colorspace_t cs;
+  c2g_colorspace_init(&cs, c2g_srgb_to_xyz_d65);
+
+  float *Y = malloc(sizeof(float) * npix);
+  float *gray = malloc(sizeof(float) * npix);
+  const double t0 = now_ms();
+  c2g_luminance_buf(&cs, img.rgb, 3, npix, Y);
+
+  if(!strcmp(method, "none"))
+  {
+    /* pass-through: I/O check only */
+  }
+  else if(!strcmp(method, "luminance"))
+  {
+    memcpy(gray, Y, sizeof(float) * npix);
+    c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
+  }
+  else
+    die("unknown method", method);
+
+  const double t1 = now_ms();
+  if(show_time) printf("time_ms=%.3f\n", t1 - t0);
+  if(write_tiff(out_path, &img, out16)) die("cannot write TIFF", out_path);
+  free(gray);
+  free(Y);
+  free(img.rgb);
+  return 0;
+}

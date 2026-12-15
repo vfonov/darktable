@@ -124,10 +124,13 @@ static double now_ms(void)
 static void usage(void)
 {
   fprintf(stderr,
-          "usage: c2g_cli --method none|luminance [options] in.tif out.tif\n"
+          "usage: c2g_cli --method none|luminance|global|gcs [options] in.tif out.tif\n"
+          "  global (= rtcpd): Lu/Xu/Jia real-time bimodal energy; gcs: GcsDecolor2\n"
           "  --strength S         blend luminance (0) -> method (1), default 1\n"
           "  --encoding E         linear|perceptual, default perceptual\n"
           "  --input-transfer T   auto|linear|srgb (auto: float=linear, int=srgb)\n"
+          "  --pair-threshold T   drop estimation pairs with RGB distance < T\n"
+          "                       (default 0 for global, 0.07 for gcs)\n"
           "  --out16              write 16-bit sRGB-encoded instead of float linear\n"
           "  --time               print time_ms=<processing time>\n");
 }
@@ -138,6 +141,7 @@ int main(int argc, char **argv)
   float strength = 1.0f;
   int encoding = 1, out16 = 0, show_time = 0;
   transfer_t xfer = XFER_AUTO;
+  float pair_threshold = -1.0f; /* < 0: variant default */
 
   for(int i = 1; i < argc; i++)
   {
@@ -157,6 +161,7 @@ int main(int argc, char **argv)
       const char *v = NEXT();
       xfer = !strcmp(v, "linear") ? XFER_LINEAR : !strcmp(v, "srgb") ? XFER_SRGB : XFER_AUTO;
     }
+    else if(!strcmp(a, "--pair-threshold")) pair_threshold = strtof(NEXT(), NULL);
     else if(!strcmp(a, "--out16")) out16 = 1;
     else if(!strcmp(a, "--time")) show_time = 1;
     else if(!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
@@ -167,7 +172,6 @@ int main(int argc, char **argv)
 #undef NEXT
   }
   if(!method || !in_path || !out_path) { usage(); return 2; }
-  (void)encoding;
 
   image_t img = { 0 };
   if(read_tiff(in_path, xfer, &img)) die("cannot read TIFF", in_path);
@@ -188,6 +192,19 @@ int main(int argc, char **argv)
   {
     memcpy(gray, Y, sizeof(float) * npix);
     c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
+  }
+  else if(!strcmp(method, "global") || !strcmp(method, "rtcpd") || !strcmp(method, "gcs"))
+  {
+    c2g_global_params_t gp;
+    c2g_global_params_init(&gp, !strcmp(method, "gcs") ? C2G_VARIANT_GCS : C2G_VARIANT_RTCPD, encoding,
+                           c2g_srgb_to_xyz_d65);
+    gp.stride = 3;
+    if(pair_threshold >= 0.0f) gp.pair_threshold = pair_threshold;
+    c2g_global_estimate(img.rgb, img.width, img.height, &gp);
+    c2g_global_apply(img.rgb, gray, npix, &gp);
+    c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
+    printf("weights=%.6f,%.6f,%.6f objective=%.9g npairs=%d\n", gp.weights[0], gp.weights[1], gp.weights[2],
+           gp.objective, gp.npairs);
   }
   else
     die("unknown method", method);

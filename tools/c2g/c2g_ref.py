@@ -3,6 +3,8 @@
 These are slow, straightforward transcriptions of the papers / reference code.
 They are used only by the tests and the comparison scripts.
 """
+import functools
+
 import numpy as np
 
 # linear sRGB (Rec.709 primaries), D65 white -- IEC 61966-2-1
@@ -104,3 +106,104 @@ def lab_to_din99(lab):
     scale = np.divide(Cp, C, out=np.ones_like(C), where=C > 0)
     L99 = 105.51 * np.log1p(0.0158 * lab[..., 0])
     return np.stack([L99, e * scale, f * scale], axis=-1)
+
+
+# --------------------------------------------------------------------------
+# hashing (must match c2g_splitmix64 / c2g_hash4 in c2g_core.h)
+# --------------------------------------------------------------------------
+_M64 = (1 << 64) - 1
+
+
+def splitmix64(x):
+    x = (x + 0x9E3779B97F4A7C15) & _M64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _M64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _M64
+    return x ^ (x >> 31)
+
+
+def hash4(a, b, c, d):
+    h = splitmix64(a & _M64)
+    h = splitmix64(h ^ (b & _M64))
+    h = splitmix64(h ^ (c & _M64))
+    return splitmix64(h ^ (d & _M64))
+
+
+# --------------------------------------------------------------------------
+# global methods (rtcpd: Lu/Xu/Jia 2012 real-time; gcs: GcsDecolor2, Eq. 18)
+# --------------------------------------------------------------------------
+GLOBAL_SEED = 0x6332672d676c6f62
+
+
+def area_matrix(n, m):
+    """m x n matrix averaging n samples into m cells with exact overlap areas."""
+    A = np.zeros((m, n))
+    for o in range(m):
+        a, b = o * n / m, (o + 1) * n / m
+        for i in range(int(np.floor(a)), min(int(np.ceil(b)), n)):
+            A[o, i] = max(0.0, min(b, i + 1) - max(a, i)) * m / n
+    return A
+
+
+def downsample_area(rgb, ow, oh):
+    h, w = rgb.shape[:2]
+    Ay, Ax = area_matrix(h, oh), area_matrix(w, ow)
+    tmp = np.tensordot(Ay, rgb, axes=(1, 0))            # oh x w x 3
+    return np.tensordot(tmp, Ax, axes=(1, 1)).transpose(0, 2, 1)  # oh x ow x 3
+
+
+def candidates():
+    return np.array([(r / 10, g / 10, (10 - r - g) / 10) for r in range(11) for g in range(11 - r)])
+
+
+@functools.lru_cache(maxsize=None)
+def _global_pairs_cached(w, h, seed):
+    idx = np.arange(w * h).reshape(h, w)
+    pa = [idx[:, :-1].ravel(), idx[:-1, :].ravel()]
+    pb = [idx[:, 1:].ravel(), idx[1:, :].ravel()]
+    n = w * h
+    rnd = np.array([hash4(seed, i, 0, 0) % n for i in range(n)])
+    rnd = np.where(rnd == np.arange(n), (rnd + 1) % n, rnd)
+    pa.append(np.arange(n))
+    pb.append(rnd)
+    return np.concatenate(pa), np.concatenate(pb)
+
+
+def global_pairs(w, h, seed=GLOBAL_SEED):
+    pa, pb = _global_pairs_cached(w, h, seed)
+    return pa.copy(), pb.copy()
+
+
+def rtcpd_energy(enc, delta, pa, pb, w, sigma=0.05):
+    dg = (enc[pa] - enc[pb]) @ w
+    a = (dg - delta) ** 2 / (2 * sigma ** 2)
+    b = (dg + delta) ** 2 / (2 * sigma ** 2)
+    return np.sum(-np.logaddexp(-a, -b))
+
+
+def gcs_objective(enc, pa, pb, w, eps=0.25):
+    dg = np.abs((enc[pa] - enc[pb]) @ w)[:, None]
+    di = np.abs(enc[pa] - enc[pb]) + eps
+    return -np.sum(2 * di * dg / (di ** 2 + dg ** 2))
+
+
+def global_estimate(rgb_lin, variant="rtcpd", encoding="perceptual", m=SRGB_TO_XYZ, size=64,
+                    pair_threshold=None):
+    """Returns (weights, objective, all candidate objectives)."""
+    h, w = rgb_lin.shape[:2]
+    ow, oh = min(size, w), min(size, h)
+    small = downsample_area(np.asarray(rgb_lin, np.float64), ow, oh).reshape(-1, 3)
+    enc = srgb_oetf(small) if encoding == "perceptual" else small
+    lab = rgb_to_lab(small, m)
+    pa, pb = global_pairs(ow, oh)
+    thr = (0.07 if variant == "gcs" else 0.0) if pair_threshold is None else pair_threshold
+    if thr > 0:
+        keep = np.linalg.norm(enc[pa] - enc[pb], axis=1) >= thr
+        pa, pb = pa[keep], pb[keep]
+    delta = np.linalg.norm(lab[pa] - lab[pb], axis=1) / 100.0
+    cand = candidates()
+    if variant == "gcs":
+        objs = np.array([gcs_objective(enc, pa, pb, c) for c in cand])
+    else:
+        objs = np.array([rtcpd_energy(enc, delta, pa, pb, c) for c in cand])
+    best = int(np.argmin(objs))
+    return cand[best], objs[best], objs

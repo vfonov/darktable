@@ -133,6 +133,251 @@ static void test_din99(void)
   CHECK_NEAR(din[2], f * Cp / C, 1e-3);
 }
 
+/* ---------------------------------------------------------------- global */
+
+static void test_global_candidates(void)
+{
+  float w[C2G_GLOBAL_NCAND][3];
+  CHECK(c2g_global_candidates(w) == 66);
+  int has_pure[3] = { 0, 0, 0 };
+  for(int i = 0; i < 66; i++)
+  {
+    CHECK_NEAR(w[i][0] + w[i][1] + w[i][2], 1.0, 1e-6);
+    CHECK(w[i][0] >= 0.0f && w[i][1] >= 0.0f && w[i][2] >= 0.0f);
+    for(int c = 0; c < 3; c++) has_pure[c] |= w[i][c] > 0.999f;
+    for(int j = 0; j < i; j++) /* all distinct */
+      CHECK(fabsf(w[i][0] - w[j][0]) + fabsf(w[i][1] - w[j][1]) > 0.05f);
+  }
+  CHECK(has_pure[0] && has_pure[1] && has_pure[2]);
+}
+
+static void test_downsample_constant(void)
+{
+  const int w = 157, h = 101, stride = 4;
+  float *in = malloc(sizeof(float) * stride * w * h);
+  for(int k = 0; k < w * h; k++) { in[4 * k] = 0.2f; in[4 * k + 1] = 0.5f; in[4 * k + 2] = 0.7f; in[4 * k + 3] = 9.0f; }
+  float out[64 * 64 * 3];
+  c2g_downsample_area(in, w, h, stride, 64, 64, out);
+  float maxerr = 0.0f;
+  for(int k = 0; k < 64 * 64; k++)
+  {
+    maxerr = fmaxf(maxerr, fabsf(out[3 * k] - 0.2f));
+    maxerr = fmaxf(maxerr, fabsf(out[3 * k + 1] - 0.5f));
+    maxerr = fmaxf(maxerr, fabsf(out[3 * k + 2] - 0.7f));
+  }
+  CHECK(maxerr < 1e-5f);
+  /* the mean is preserved for non-constant input */
+  double sum_in = 0.0, sum_out = 0.0;
+  for(int k = 0; k < w * h; k++) { in[4 * k] = (float)((k * 7919) % 1000) / 1000.0f; sum_in += in[4 * k]; }
+  c2g_downsample_area(in, w, h, stride, 64, 64, out);
+  for(int k = 0; k < 64 * 64; k++) sum_out += out[3 * k];
+  CHECK_NEAR(sum_out / (64 * 64), sum_in / (w * h), 1e-4);
+  free(in);
+}
+
+static void test_global_pairs(void)
+{
+  const int w = 64, h = 64, n = w * h;
+  const int maxp = c2g_global_max_pairs(w, h);
+  CHECK(maxp == (w - 1) * h + w * (h - 1) + n);
+  int *a1 = malloc(sizeof(int) * maxp), *b1 = malloc(sizeof(int) * maxp);
+  int *a2 = malloc(sizeof(int) * maxp), *b2 = malloc(sizeof(int) * maxp);
+  const int n1 = c2g_global_pairs(w, h, 42, a1, b1);
+  const int n2 = c2g_global_pairs(w, h, 42, a2, b2);
+  CHECK(n1 == maxp && n2 == n1);
+  int same = 1, self = 0, oob = 0;
+  for(int i = 0; i < n1; i++)
+  {
+    same &= a1[i] == a2[i] && b1[i] == b2[i];
+    self += a1[i] == b1[i];
+    oob += a1[i] < 0 || a1[i] >= n || b1[i] < 0 || b1[i] >= n;
+  }
+  CHECK(same);
+  CHECK(self == 0);
+  CHECK(oob == 0);
+  /* a different seed changes the random pairs only */
+  c2g_global_pairs(w, h, 43, a2, b2);
+  int diff_local = 0, diff_rand = 0;
+  const int nlocal = (w - 1) * h + w * (h - 1);
+  for(int i = 0; i < n1; i++)
+    if(b1[i] != b2[i])
+    {
+      if(i < nlocal) diff_local++;
+      else diff_rand++;
+    }
+  CHECK(diff_local == 0);
+  CHECK(diff_rand > n / 2);
+  free(a1); free(b1); free(a2); free(b2);
+}
+
+static void test_rtcpd_energy_hand(void)
+{
+  /* two pixels, one pair: gray difference dg, contrast delta */
+  const float enc[6] = { 0.6f, 0.2f, 0.1f, 0.3f, 0.4f, 0.5f };
+  const float delta[1] = { 0.2f };
+  const int pa[1] = { 0 }, pb[1] = { 1 };
+  const float w[3] = { 0.5f, 0.3f, 0.2f };
+  const double sigma = 0.05;
+  const double g0 = 0.5 * 0.6 + 0.3 * 0.2 + 0.2 * 0.1, g1 = 0.5 * 0.3 + 0.3 * 0.4 + 0.2 * 0.5;
+  const double dg = g0 - g1, s2 = 2 * sigma * sigma;
+  const double expect = -log(exp(-(dg - 0.2) * (dg - 0.2) / s2) + exp(-(dg + 0.2) * (dg + 0.2) / s2));
+  CHECK_NEAR(c2g_rtcpd_energy(enc, delta, pa, pb, 1, w, sigma), expect, 1e-6 * fabs(expect));
+  /* large mismatch must not overflow to inf */
+  const float delta_big[1] = { 1.5f };
+  CHECK(isfinite(c2g_rtcpd_energy(enc, delta_big, pa, pb, 1, w, sigma)));
+}
+
+static void test_gcs_objective_hand(void)
+{
+  /* GcsDecolor Eq. 18 on 3 pairs, computed by hand in double precision */
+  const float enc[12] = { 0.9f, 0.1f, 0.2f, 0.2f, 0.8f, 0.3f, 0.5f, 0.5f, 0.5f, 0.1f, 0.1f, 0.9f };
+  const int pa[3] = { 0, 1, 2 }, pb[3] = { 1, 2, 3 };
+  const float w[3] = { 0.3f, 0.6f, 0.1f };
+  const double eps = 0.25;
+  double expect = 0.0;
+  for(int k = 0; k < 3; k++)
+  {
+    double dg = 0.0;
+    for(int c = 0; c < 3; c++) dg += (double)w[c] * ((double)enc[3 * pa[k] + c] - enc[3 * pb[k] + c]);
+    dg = fabs(dg);
+    for(int c = 0; c < 3; c++)
+    {
+      const double di = fabs((double)enc[3 * pa[k] + c] - enc[3 * pb[k] + c]) + eps;
+      expect -= 2.0 * di * dg / (di * di + dg * dg);
+    }
+  }
+  CHECK_NEAR(c2g_gcs_objective(enc, pa, pb, 3, w, eps), expect, 1e-9);
+  /* bounded in [-3|P|, 0]: each term is a similarity in [0, 1] */
+  const double o = c2g_gcs_objective(enc, pa, pb, 3, w, eps);
+  CHECK(o <= 0.0 && o >= -9.0);
+}
+
+static void test_gcs_pair_filter(void)
+{
+  /* smooth low-contrast image: most neighbour pairs are closer than 0.07 */
+  const int w = 64, h = 64;
+  float *img = malloc(sizeof(float) * 3 * w * h);
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+    {
+      float *p = img + 3 * (y * w + x);
+      p[0] = 0.2f + 0.5f * x / w;
+      p[1] = 0.3f;
+      p[2] = 0.6f - 0.4f * y / h;
+    }
+  c2g_global_params_t p;
+  c2g_global_params_init(&p, C2G_VARIANT_GCS, 1, c2g_srgb_to_xyz_d65);
+  CHECK_NEAR(p.pair_threshold, 0.07, 1e-7);
+  c2g_global_estimate(img, w, h, &p);
+  const int filtered = p.npairs;
+  p.pair_threshold = 0.0f;
+  c2g_global_estimate(img, w, h, &p);
+  CHECK(p.npairs == c2g_global_max_pairs(w, h));
+  CHECK(filtered < p.npairs / 2); /* local pairs dropped, random ones mostly kept */
+  CHECK(filtered > 0);
+  free(img);
+}
+
+static float *make_gray_ramp(int w, int h, int stride)
+{
+  float *img = malloc(sizeof(float) * stride * w * h);
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+      for(int c = 0; c < stride; c++) img[stride * (y * w + x) + c] = c2g_y_from_lstar(100.0f * x / (w - 1));
+  return img;
+}
+
+static float *make_isoluminant(int w, int h, int stride, const c2g_colorspace_t *cs)
+{
+  /* left half reddish, right half greenish, both at L* = 60 (sRGB linear values from Lab) */
+  const float red[3] = { 0.703556f, 0.168871f, 0.150157f }; /* Lab (60, 40, 22) */
+  const float grn[3] = { 0.072869f, 0.359042f, 0.124230f }; /* Lab (60,-40, 25) */
+  float *img = malloc(sizeof(float) * stride * w * h);
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+      for(int c = 0; c < 3; c++) img[stride * (y * w + x) + c] = (x < w / 2 ? red : grn)[c];
+  (void)cs;
+  return img;
+}
+
+static void test_global_neutral_identity(void)
+{
+  const int w = 200, h = 40, stride = 3;
+  float *img = make_gray_ramp(w, h, stride);
+  for(int variant = 0; variant < 2; variant++)
+    for(int enc = 0; enc < 2; enc++)
+    {
+      c2g_global_params_t p;
+      c2g_global_params_init(&p, variant, enc, c2g_srgb_to_xyz_d65);
+      p.stride = stride;
+      c2g_global_estimate(img, w, h, &p);
+      CHECK_NEAR(p.weights[0] + p.weights[1] + p.weights[2], 1.0, 1e-6);
+      float *gray = malloc(sizeof(float) * w * h);
+      c2g_global_apply(img, gray, (size_t)w * h, &p);
+      float maxerr = 0.0f;
+      for(int k = 0; k < w * h; k++) maxerr = fmaxf(maxerr, fabsf(gray[k] - img[stride * k]));
+      CHECK(maxerr < 1e-5f);
+      free(gray);
+    }
+  free(img);
+}
+
+static void test_global_isoluminant_not_flat(void)
+{
+  const int w = 128, h = 64, stride = 4;
+  c2g_colorspace_t cs;
+  c2g_colorspace_init(&cs, c2g_srgb_to_xyz_d65);
+  float *img = make_isoluminant(w, h, stride, &cs);
+  float lab_r[3], lab_g[3];
+  c2g_rgb_to_lab(&cs, img, lab_r);
+  c2g_rgb_to_lab(&cs, img + stride * (w - 1), lab_g);
+  CHECK_NEAR(lab_r[0], lab_g[0], 0.5); /* the fixture is isoluminant */
+  for(int variant = 0; variant < 2; variant++)
+  {
+    c2g_global_params_t p;
+    c2g_global_params_init(&p, variant, 1, c2g_srgb_to_xyz_d65);
+    p.stride = stride;
+    c2g_global_estimate(img, w, h, &p);
+    float *gray = malloc(sizeof(float) * w * h);
+    c2g_global_apply(img, gray, (size_t)w * h, &p);
+    const float dl = fabsf(c2g_lstar_from_y(gray[0]) - c2g_lstar_from_y(gray[w - 1]));
+    CHECK(dl > 10.0f);
+    free(gray);
+  }
+  free(img);
+}
+
+static void test_global_apply_weighted_sum(void)
+{
+  const float rgb[6] = { 0.1f, 0.5f, 0.9f, 0.7f, 0.2f, 0.05f };
+  c2g_global_params_t p;
+  c2g_global_params_init(&p, 0, 0, c2g_srgb_to_xyz_d65);
+  p.stride = 3;
+  p.weights[0] = 0.2f; p.weights[1] = 0.3f; p.weights[2] = 0.5f;
+  float g[2];
+  c2g_global_apply(rgb, g, 2, &p);
+  CHECK_NEAR(g[0], 0.2 * 0.1 + 0.3 * 0.5 + 0.5 * 0.9, 1e-6);
+  p.encoding = 1; /* perceptual: mix the encoded values, decode the result */
+  c2g_global_apply(rgb, g, 2, &p);
+  const float e = 0.2f * c2g_srgb_oetf(0.7f) + 0.3f * c2g_srgb_oetf(0.2f) + 0.5f * c2g_srgb_oetf(0.05f);
+  CHECK_NEAR(g[1], c2g_srgb_eotf(e), 1e-6);
+}
+
+static void test_global_deterministic(void)
+{
+  const int w = 300, h = 200, stride = 3;
+  float *img = malloc(sizeof(float) * stride * w * h);
+  for(int k = 0; k < stride * w * h; k++) img[k] = (float)((k * 2654435761u) % 1000u) / 1000.0f;
+  c2g_global_params_t p1, p2;
+  c2g_global_params_init(&p1, 0, 1, c2g_srgb_to_xyz_d65);
+  c2g_global_params_init(&p2, 0, 1, c2g_srgb_to_xyz_d65);
+  p1.stride = p2.stride = stride;
+  c2g_global_estimate(img, w, h, &p1);
+  c2g_global_estimate(img, w, h, &p2);
+  CHECK(memcmp(p1.weights, p2.weights, sizeof(p1.weights)) == 0);
+  free(img);
+}
+
 int main(void)
 {
   RUN(test_srgb_transfer);
@@ -141,6 +386,16 @@ int main(void)
   RUN(test_colorspace_white_from_matrix);
   RUN(test_lstar_roundtrip);
   RUN(test_din99);
+  RUN(test_global_candidates);
+  RUN(test_downsample_constant);
+  RUN(test_global_pairs);
+  RUN(test_rtcpd_energy_hand);
+  RUN(test_gcs_objective_hand);
+  RUN(test_gcs_pair_filter);
+  RUN(test_global_neutral_identity);
+  RUN(test_global_isoluminant_not_flat);
+  RUN(test_global_apply_weighted_sum);
+  RUN(test_global_deterministic);
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -27,7 +27,7 @@ cli: $(BUILD)/c2g_cli
 ctest: $(BUILD)/test_core
 	./$(BUILD)/test_core
 
-pytest: cli
+pytest: $(if $(wildcard c2g_cli.c),cli)
 	$(PY) -m unittest discover -s tests -p 'test_*.py' -v
 
 test: ctest pytest

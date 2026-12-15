@@ -123,5 +123,40 @@ class TestFields(GradientCase):
                                 self.assertLess(p999, 1e-3, pair)
 
 
+class TestSolverStages(GradientCase):
+    """Operator, dot products, multigrid stencils and one V-cycle on the CPU fields."""
+
+    def test_op_and_dot(self):
+        for name, src in self.inputs.items():
+            outs = self.run_all("gop", src, name)
+            ops = {d: o[:-2] for d, o in outs.items()}
+            dots = {d: o[-2:] for d, o in outs.items()}
+            res = self.report("gop", name, "Ax/rel", ops, rel=True)
+            dres = {p: np.abs(dots[p[0]] - dots[p[1]]) / np.abs(dots["cpu"]) for p in PAIRS}
+            LINES.append(f"gop       {name:11s} dots   " + "  ".join(
+                f"{a}-{b} rel {dres[(a, b)].max():.1e}" for a, b in PAIRS) + "\n")
+            with self.subTest(image=name):
+                for pair, (mean, p999, mx) in res.items():
+                    self.assertLess(mx, 1e-5, pair)
+                for pair, d in dres.items():
+                    self.assertLess(d.max(), 1e-6, pair)
+
+    def test_multigrid_stencils(self):
+        for name, src in self.inputs.items():
+            outs = self.run_all("gmg", src, name)
+            res = self.report("gmg", name, "st/rel", outs, rel=True)
+            with self.subTest(image=name):
+                for pair, (mean, p999, mx) in res.items():
+                    self.assertLess(mx, 1e-5, pair)
+
+    def test_vcycle(self):
+        for name, src in self.inputs.items():
+            outs = self.run_all("gvcycle", src, name)
+            res = self.report("gvcycle", name, "x/rel", outs, rel=True)
+            with self.subTest(image=name):
+                for pair, (mean, p999, mx) in res.items():
+                    self.assertLess(mx, 1e-4, pair)
+
+
 if __name__ == "__main__":
     unittest.main()

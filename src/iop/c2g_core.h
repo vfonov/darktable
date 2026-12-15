@@ -1084,6 +1084,20 @@ C2G_INLINE float c2g_dfun(const float lambda, const float kappa, const int form)
   return 1.0f / (1.0f + kappa * (form ? l * l : l));
 }
 
+/* normalised Gaussian weights k[0 .. 2r], r = ceil(3 sigma) (sigma > 0.1);
+ * shared by the CPU blur and the OpenCL driver */
+C2G_INLINE float *c2g__gauss_weights(const float sigma, int *radius)
+{
+  const int r = (int)ceilf(3.0f * sigma);
+  float *k = (float *)malloc(sizeof(float) * (2 * r + 1));
+  if(!k) return NULL;
+  double ks = 0.0;
+  for(int i = -r; i <= r; i++) ks += k[i + r] = expf(-0.5f * i * i / (sigma * sigma));
+  for(int i = 0; i <= 2 * r; i++) k[i] = (float)(k[i] / ks);
+  *radius = r;
+  return k;
+}
+
 /* separable Gaussian, clamp-to-edge; sigma <= 0.1 copies */
 C2G_INLINE void c2g__gauss_blur(const float *in, float *out, const int w, const int h, const float sigma)
 {
@@ -1092,11 +1106,8 @@ C2G_INLINE void c2g__gauss_blur(const float *in, float *out, const int w, const 
     if(out != in) memcpy(out, in, sizeof(float) * w * h);
     return;
   }
-  const int r = (int)ceilf(3.0f * sigma);
-  float *k = (float *)malloc(sizeof(float) * (2 * r + 1));
-  double ks = 0.0;
-  for(int i = -r; i <= r; i++) ks += k[i + r] = expf(-0.5f * i * i / (sigma * sigma));
-  for(int i = 0; i <= 2 * r; i++) k[i] = (float)(k[i] / ks);
+  int r = 0;
+  float *k = c2g__gauss_weights(sigma, &r);
   float *tmp = (float *)malloc(sizeof(float) * w * h);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)

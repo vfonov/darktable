@@ -6,15 +6,23 @@
  *
  * usage: c2g_clrun PLATFORM METHOD in.raw out.raw [key=value ...]
  *   PLATFORM  cpu | substring of the OpenCL platform name (e.g. "Portable", "NVIDIA")
- *   METHOD    global | stress
- *   raw files: int32 width, int32 height, then float32 RGBA rows
+ *   METHOD    global | stress | gradient | gfields | gop | gmg | gvcycle
+ *   raw files: int32 width, int32 height, then float32 RGBA rows; the g*
+ *   stage dumps write the same header followed by float32 planes:
+ *     gfields  c0 vx vy d11 d12 d22 b
+ *     gop      (I + tau G^T D G) x, then dot(x, x) and dot(x, Ax)
+ *     gmg      level-0 diagonal, then the 9-coefficient stencils of levels 1..
+ *     gvcycle  one V-cycle applied to a fixed right-hand side
+ *   gop, gmg and gvcycle use the CPU fields on every platform.
  *   keys: enc, strength, w0 w1 w2 (global); radius samples iterations enhance scale (stress);
+ *         metric sigma gstrength gradius steps eq3 iso kappa dform scale (gradient);
  *         y0 y1 y2 (luminance row, default Rec.709 D65 Y)
  */
 #define CL_TARGET_OPENCL_VERSION 120
 #include <CL/cl.h>
 
 #include "c2g_core.h"
+#include "c2g_cl_gradient.h"
 
 #include <stdio.h>
 
@@ -74,7 +82,129 @@ typedef struct opts_t
 {
   int enc, samples, iterations, enhance;
   float strength, w[3], radius, scale, yrow[3];
+  c2g_gradient_params_t gp;
 } opts_t;
+
+static void write_flat(const char *p, const float *b, int w, int h, size_t count)
+{
+  FILE *f = fopen(p, "wb");
+  if(!f) die("cannot write output", 0);
+  fwrite(&w, 4, 1, f);
+  fwrite(&h, 4, 1, f);
+  fwrite(b, sizeof(float), count, f);
+  fclose(f);
+}
+
+static int is_stage(const char *method)
+{
+  return !strcmp(method, "gfields") || !strcmp(method, "gop") || !strcmp(method, "gmg")
+         || !strcmp(method, "gvcycle");
+}
+
+/* fixed test vector in [-0.5, 0.5) */
+static float pattern(const size_t k, const unsigned salt)
+{
+  return (float)((k * 2654435761u + salt * 40503u) % 1000003u) / 1000003.0f - 0.5f;
+}
+
+/* CPU fields and b = G^T D V, as c2g_gradient computes them */
+static void cpu_fields(const float *in, int W, int H, const opts_t *o, c2g_gradient_fields_t *F, float *b)
+{
+  const size_t n = (size_t)W * H;
+  if(c2g_gradient_fields(in, (c2g_roi_t){ W, H, 0.0f, 0.0f, o->scale }, &o->gp, F, 0)) die("fields", 0);
+  float *t1 = malloc(sizeof(float) * n), *t2 = malloc(sizeof(float) * n);
+  for(size_t k = 0; k < n; k++)
+  {
+    t1[k] = F->d11[k] * F->vx[k] + F->d12[k] * F->vy[k];
+    t2[k] = F->d12[k] * F->vx[k] + F->d22[k] * F->vy[k];
+  }
+  c2g__grad_adj(t1, t2, W, H, b);
+  free(t1);
+  free(t2);
+}
+
+static float grad_tau(int W, int H, const opts_t *o)
+{
+  (void)W;
+  (void)H;
+  const int steps = o->gp.steps > 0 ? o->gp.steps : 1;
+  const double rb = (double)o->gp.radius * o->scale;
+  return (float)(0.5 * rb * rb / steps);
+}
+
+/* number of floats of the gmg dump */
+static size_t mg_count(int W, int H)
+{
+  size_t c = (size_t)W * H;
+  int lw = W, lh = H, nl = 1;
+  while(nl < C2G_MG_MAX_LEVELS && lw > 8 && lh > 8)
+  {
+    lw = (lw + 1) / 2;
+    lh = (lh + 1) / 2;
+    c += (size_t)9 * lw * lh;
+    nl++;
+  }
+  return c;
+}
+
+/* CPU stage dumps; returns the number of floats written to out */
+static size_t cpu_stage(const char *method, const float *in, float *out, int W, int H, const opts_t *o)
+{
+  const size_t n = (size_t)W * H;
+  c2g_gradient_fields_t F;
+  float *b = malloc(sizeof(float) * n);
+  cpu_fields(in, W, H, o, &F, b);
+  size_t count = 0;
+  if(!strcmp(method, "gfields"))
+  {
+    const float *pl[7] = { F.c0, F.vx, F.vy, F.d11, F.d12, F.d22, b };
+    for(int t = 0; t < 7; t++) memcpy(out + t * n, pl[t], sizeof(float) * n);
+    count = 7 * n;
+  }
+  else
+  {
+    const c2g__op_t op = { F.d11, F.d12, F.d22, W, H, 1.0f, grad_tau(W, H, o) };
+    if(!strcmp(method, "gop"))
+    {
+      float *x = malloc(sizeof(float) * n);
+      double *rows = malloc(sizeof(double) * H);
+      for(size_t k = 0; k < n; k++) x[k] = pattern(k, 1);
+      c2g__op_apply(&op, x, out);
+      out[n] = (float)c2g__dot(x, x, W, H, rows);
+      out[n + 1] = (float)c2g__dot(x, out, W, H, rows);
+      count = n + 2;
+      free(x);
+      free(rows);
+    }
+    else
+    {
+      c2g__mg_t mg;
+      c2g__mg_build(&mg, &op);
+      if(!strcmp(method, "gmg"))
+      {
+        memcpy(out, mg.diag0, sizeof(float) * n);
+        count = n;
+        for(int l = 1; l < mg.nlev; l++)
+        {
+          const size_t ln = (size_t)9 * mg.lev[l].w * mg.lev[l].h;
+          memcpy(out + count, mg.lev[l].st, sizeof(float) * ln);
+          count += ln;
+        }
+      }
+      else
+      {
+        for(size_t k = 0; k < n; k++) mg.lev[0].b[k] = pattern(k, 2);
+        c2g__mg_vcycle(&mg, 0);
+        memcpy(out, mg.lev[0].x, sizeof(float) * n);
+        count = n;
+      }
+      c2g__mg_free(&mg);
+    }
+  }
+  free(b);
+  c2g_gradient_fields_free(&F);
+  return count;
+}
 
 static void cpu_run(const char *method, const float *in, float *out, int W, int H, const opts_t *o)
 {
@@ -87,6 +217,12 @@ static void cpu_run(const char *method, const float *in, float *out, int W, int 
     gp.stride = 4;
     memcpy(gp.weights, o->w, sizeof(gp.weights));
     c2g_global_apply(in, gray, n, &gp);
+  }
+  else if(!strcmp(method, "gradient"))
+  {
+    c2g_gradient_params_t gp = o->gp;
+    if(c2g_gradient(in, gray, (c2g_roi_t){ W, H, 0.0f, 0.0f, o->scale }, &gp)) die("gradient", 0);
+    printf("pcg_iterations=%d residual=%.3g\n", gp.iterations, gp.residual);
   }
   else
   {
@@ -111,7 +247,130 @@ static void cpu_run(const char *method, const float *in, float *out, int W, int 
   free(gray);
 }
 
-static void cl_run(const char *platform, const char *method, const float *in, float *out, int W, int H,
+/* ---- OpenCL backend of src/iop/c2g_cl_gradient.h ------------------------ */
+
+typedef struct clb_t
+{
+  cl_context ctx;
+  cl_command_queue q;
+  cl_kernel k[C2G_K_COUNT];
+} clb_t;
+
+static void *clb_alloc(void *c, size_t bytes)
+{
+  cl_int err;
+  cl_mem m = clCreateBuffer(((clb_t *)c)->ctx, CL_MEM_READ_WRITE, bytes, NULL, &err);
+  return err == CL_SUCCESS ? m : NULL;
+}
+
+static void clb_release(void *c, void *mem)
+{
+  (void)c;
+  clReleaseMemObject((cl_mem)mem);
+}
+
+static int clb_write(void *c, void *mem, const void *host, size_t bytes)
+{
+  return clEnqueueWriteBuffer(((clb_t *)c)->q, (cl_mem)mem, CL_TRUE, 0, bytes, host, 0, NULL, NULL);
+}
+
+static int clb_read(void *c, void *mem, void *host, size_t bytes)
+{
+  return clEnqueueReadBuffer(((clb_t *)c)->q, (cl_mem)mem, CL_TRUE, 0, bytes, host, 0, NULL, NULL);
+}
+
+static int clb_run(void *c, int kernel, size_t gx, size_t gy, const size_t *local, int nargs,
+                   const c2g_cl_arg_t *args)
+{
+  clb_t *b = c;
+  cl_kernel k = b->k[kernel];
+  for(int i = 0; i < nargs; i++)
+  {
+    const cl_int e = clSetKernelArg(k, i, args[i].size, args[i].ptr);
+    if(e != CL_SUCCESS)
+    {
+      fprintf(stderr, "c2g_clrun: %s arg %d: %d\n", c2g_cl_kernel_names[kernel], i, e);
+      return e;
+    }
+  }
+  /* as darktable: round the global size up, the kernels check bounds */
+  const size_t lx = local ? local[0] : 32, ly = local ? local[1] : 8;
+  const size_t g[2] = { (gx + lx - 1) / lx * lx, (gy + ly - 1) / ly * ly };
+  const cl_int e = clEnqueueNDRangeKernel(b->q, k, 2, NULL, g, local, 0, NULL, NULL);
+  if(e != CL_SUCCESS) fprintf(stderr, "c2g_clrun: %s: %d\n", c2g_cl_kernel_names[kernel], e);
+  return e;
+}
+
+/* OpenCL stage dumps (gop, gmg, gvcycle on the CPU fields); returns the
+ * number of floats written to out */
+static size_t cl_stage(const c2g_cl_backend_t *B, cl_mem dev_in, const char *method, const float *in, float *out,
+                       int W, int H, const opts_t *o)
+{
+  const size_t n = (size_t)W * H;
+  size_t count = 0;
+  c2g_cl_fields_t F;
+  if(!strcmp(method, "gfields"))
+  {
+    if(c2g_cl_fields(B, dev_in, W, H, o->scale, &o->gp, &F, 1)) die("c2g_cl_fields", 0);
+    void *pl[7] = { F.c0, F.vx, F.vy, F.d11, F.d12, F.d22, F.b };
+    for(int t = 0; t < 7; t++) CK(B->read(B->ctx, pl[t], out + t * n, sizeof(float) * n));
+    c2g_cl_fields_free(B, &F);
+    return 7 * n;
+  }
+  c2g_gradient_fields_t HF;
+  float *b = malloc(sizeof(float) * n);
+  cpu_fields(in, W, H, o, &HF, b);
+  if(c2g_cl_fields_upload(B, W, H, HF.c0, HF.d11, HF.d12, HF.d22, b, &F)) die("upload", 0);
+  c2g_cl_mg_t mg;
+  if(c2g_cl_mg_build(B, &mg, &F, 1.0f, grad_tau(W, H, o))) die("c2g_cl_mg_build", 0);
+  if(!strcmp(method, "gop"))
+  {
+    float *x = malloc(sizeof(float) * n);
+    for(size_t k = 0; k < n; k++) x[k] = pattern(k, 1);
+    void *dx = NULL, *dy = NULL;
+    if(c2g_cl_alloc(B, &dx, n) || c2g_cl_alloc(B, &dy, n)) die("alloc", 0);
+    CK(B->write(B->ctx, dx, x, sizeof(float) * n));
+    CK(c2g_cl_op(B, &mg, dx, dy));
+    CK(B->read(B->ctx, dy, out, sizeof(float) * n));
+    double d0 = 0.0, d1 = 0.0;
+    CK(c2g_cl_dot(B, &mg, dx, dx, &d0));
+    CK(c2g_cl_dot(B, &mg, dx, dy, &d1));
+    out[n] = (float)d0;
+    out[n + 1] = (float)d1;
+    count = n + 2;
+    c2g_cl_free(B, &dx);
+    c2g_cl_free(B, &dy);
+    free(x);
+  }
+  else if(!strcmp(method, "gmg"))
+  {
+    CK(B->read(B->ctx, mg.diag0, out, sizeof(float) * n));
+    count = n;
+    for(int l = 1; l < mg.nlev; l++)
+    {
+      const size_t ln = (size_t)9 * mg.lev[l].w * mg.lev[l].h;
+      CK(B->read(B->ctx, mg.lev[l].st, out + count, sizeof(float) * ln));
+      count += ln;
+    }
+  }
+  else
+  {
+    float *rhs = malloc(sizeof(float) * n);
+    for(size_t k = 0; k < n; k++) rhs[k] = pattern(k, 2);
+    CK(B->write(B->ctx, mg.r, rhs, sizeof(float) * n));
+    CK(c2g_cl_vcycle(B, &mg, 0, mg.r));
+    CK(B->read(B->ctx, mg.lev[0].x, out, sizeof(float) * n));
+    count = n;
+    free(rhs);
+  }
+  c2g_cl_mg_free(B, &mg);
+  c2g_cl_fields_free(B, &F);
+  c2g_gradient_fields_free(&HF);
+  free(b);
+  return count;
+}
+
+static size_t cl_run(const char *platform, const char *method, const float *in, float *out, int W, int H,
                    const opts_t *o)
 {
   cl_platform_id plats[8];
@@ -159,8 +418,29 @@ static void cl_run(const char *platform, const char *method, const float *in, fl
   CK(err);
   const cl_float4 yrow = { { o->yrow[0], o->yrow[1], o->yrow[2], 0.0f } };
   const size_t gws[2] = { (size_t)W, (size_t)H };
+  size_t count = 0;
 
-  if(!strcmp(method, "global"))
+  if(!strcmp(method, "gradient") || is_stage(method))
+  {
+    clb_t cb = { ctx, q, { 0 } };
+    for(int i = 0; i < C2G_K_COUNT; i++)
+    {
+      cb.k[i] = clCreateKernel(prog, c2g_cl_kernel_names[i], &err);
+      CK(err);
+    }
+    const c2g_cl_backend_t B = { &cb, clb_alloc, clb_release, clb_write, clb_read, clb_run };
+    if(is_stage(method))
+      count = cl_stage(&B, dev_in, method, in, out, W, H, o);
+    else
+    {
+      c2g_gradient_params_t gp = o->gp;
+      const float yr[4] = { o->yrow[0], o->yrow[1], o->yrow[2], 0.0f };
+      CK(c2g_cl_gradient(&B, dev_in, dev_out, W, H, W, H, 0, 0, o->scale, &gp, yr, o->strength));
+      printf("pcg_iterations=%d residual=%.3g\n", gp.iterations, gp.residual);
+    }
+    for(int i = 0; i < C2G_K_COUNT; i++) clReleaseKernel(cb.k[i]);
+  }
+  else if(!strcmp(method, "global"))
   {
     cl_kernel k = clCreateKernel(prog, "c2g_global", &err);
     CK(err);
@@ -242,23 +522,29 @@ static void cl_run(const char *platform, const char *method, const float *in, fl
     free(ls);
   }
   const size_t origin[3] = { 0, 0, 0 }, region[3] = { (size_t)W, (size_t)H, 1 };
-  CK(clEnqueueReadImage(q, dev_out, CL_TRUE, origin, region, 0, 0, out, 0, NULL, NULL));
+  if(!count) CK(clEnqueueReadImage(q, dev_out, CL_TRUE, origin, region, 0, 0, out, 0, NULL, NULL));
   clReleaseMemObject(dev_in);
   clReleaseMemObject(dev_out);
   clReleaseProgram(prog);
   clReleaseCommandQueue(q);
   clReleaseContext(ctx);
   free(src);
+  return count;
 }
 
 int main(int argc, char **argv)
 {
   if(argc < 5)
   {
-    fprintf(stderr, "usage: c2g_clrun PLATFORM global|stress in.raw out.raw [key=value ...]\n");
+    fprintf(stderr, "usage: c2g_clrun PLATFORM global|stress|gradient|gfields|gop|gmg|gvcycle in.raw out.raw "
+                    "[key=value ...]\n");
     return 2;
   }
-  opts_t o = { 1, 4, 10, 0, 1.0f, { 1.0f / 3, 1.0f / 3, 1.0f / 3 }, 300.0f, 1.0f, { 0.2126729f, 0.7151522f, 0.0721750f } };
+  opts_t o = { .enc = 1, .samples = 4, .iterations = 10, .enhance = 0, .strength = 1.0f,
+               .w = { 1.0f / 3, 1.0f / 3, 1.0f / 3 }, .radius = 300.0f, .scale = 1.0f,
+               .yrow = { 0.2126729f, 0.7151522f, 0.0721750f } };
+  c2g_gradient_params_init(&o.gp, c2g_srgb_to_xyz_d65);
+  o.gp.stride = 4;
   for(int i = 5; i < argc; i++)
   {
     char key[32];
@@ -274,14 +560,31 @@ int main(int argc, char **argv)
     else if(!strcmp(key, "iterations")) o.iterations = (int)v;
     else if(!strcmp(key, "enhance")) o.enhance = (int)v;
     else if(!strcmp(key, "scale")) o.scale = v;
+    else if(!strcmp(key, "metric")) o.gp.metric = (int)v;
+    else if(!strcmp(key, "sigma")) o.gp.sigma = v;
+    else if(!strcmp(key, "gstrength")) o.gp.strength = v;
+    else if(!strcmp(key, "gradius")) o.gp.radius = v;
+    else if(!strcmp(key, "steps")) o.gp.steps = (int)v;
+    else if(!strcmp(key, "eq3")) o.gp.magnitude = (int)v;
+    else if(!strcmp(key, "iso")) o.gp.diffusion = (int)v;
+    else if(!strcmp(key, "kappa")) o.gp.kappa = v;
+    else if(!strcmp(key, "dform")) o.gp.dform = (int)v;
     else die("unknown option", i);
   }
   int W, H;
   float *in = read_raw(argv[3], &W, &H);
-  float *out = calloc((size_t)4 * W * H, sizeof(float));
-  if(!strcmp(argv[1], "cpu")) cpu_run(argv[2], in, out, W, H, &o);
-  else cl_run(argv[1], argv[2], in, out, W, H, &o);
-  write_raw(argv[4], out, W, H);
+  const size_t n = (size_t)W * H;
+  float *out = calloc(8 * n + mg_count(W, H) + 16, sizeof(float));
+  size_t count = 0;
+  if(!strcmp(argv[1], "cpu"))
+  {
+    if(is_stage(argv[2])) count = cpu_stage(argv[2], in, out, W, H, &o);
+    else cpu_run(argv[2], in, out, W, H, &o);
+  }
+  else
+    count = cl_run(argv[1], argv[2], in, out, W, H, &o);
+  if(count) write_flat(argv[4], out, W, H, count);
+  else write_raw(argv[4], out, W, H);
   free(in);
   free(out);
   return 0;

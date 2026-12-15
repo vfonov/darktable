@@ -7,9 +7,9 @@
 | STRESS (local) | port of `gegl:c2g` (Kolås, Farup, Rizzi 2011) | CPU, OpenCL |
 | global (real-time) "rtcpd" | Lu, Xu, Jia, *Real-time contrast preserving decolorization*, 2012 | CPU, OpenCL |
 | global (GcsDecolor) "gcs" | GcsDecolor2 (gradient correlation similarity), Sec. IV / Alg. 2 | CPU, OpenCL |
-| gradient (Farup) | Farup et al. 2018, *Colour-to-greyscale image conversion by linear anisotropic diffusion of perceptual colour metrics* | CPU only |
+| gradient (Farup) | Farup et al. 2018, *Colour-to-greyscale image conversion by linear anisotropic diffusion of perceptual colour metrics* | CPU, OpenCL |
 
-Output is `Y + strength · (gray − Y)` with Y the luminance of the working profile, written to R=G=B. Alpha is kept. The algorithms live in the plain C99 header `src/iop/c2g_core.h`, which the module and the standalone CLI `tools/c2g/c2g_cli.c` share.
+Output is `Y + strength · (gray − Y)` with Y the luminance of the working profile, written to R=G=B. Alpha is kept. The algorithms live in the plain C99 header `src/iop/c2g_core.h`, which the module and the standalone CLI `tools/c2g/c2g_cli.c` share. The OpenCL kernels are in `data/kernels/c2g.cl`. The host-side sequence of the gradient method's OpenCL solver is `src/iop/c2g_cl_gradient.h`. It calls OpenCL through a small backend, so the module (darktable's `dt_opencl_*`) and `tools/c2g/cltest/c2g_clrun` (plain OpenCL) run the same driver code.
 
 Upstream files changed outside the new files:
 - `src/iop/CMakeLists.txt`: one `add_iop(c2g "c2g.c")`.
@@ -40,9 +40,9 @@ Tests and tools (from `tools/c2g`):
 | command | what it does | time |
 |---|---|---|
 | `make test` | C unit tests of the core (`tests/test_core.c`) and Python reference tests (numpy ports, GEGL, cv2.decolor, CLI, XMP layout, metrics) | ~30 s |
-| `make itest` | darktable-cli integration tests: module basics, preview/export consistency, tiling, CPU/pocl/GPU | ~4 min |
+| `make itest` | darktable-cli integration tests: module basics, preview/export consistency (CPU, and GPU for the gradient), tiling, CPU/pocl/GPU per kernel and per gradient-solver stage, CPU fallback | ~10 min |
 | `./compare.sh` | contact sheets and `out/compare/index.html` | ~10 min |
-| `./gui_smoke.sh` | darktable GUI under Xvfb, driven by Lua actions; screenshots to `screenshots/` | ~1 min |
+| `./gui_smoke.sh` | darktable GUI under Xvfb, driven by Lua actions; screenshots to `screenshots/`. `C2G_GUI_OPENCL=1` runs it with the NVIDIA device and logs where each pipe ran c2g | ~1 min |
 | `python3 timings.py` | `-d perf` module timings on a full-size raw, CPU vs GPU | ~5 min |
 
 Reports are written to `out/validation/*.txt`. `out/` is excluded from git.
@@ -101,8 +101,14 @@ Darktable's colour-calibration gray tab is not included. Its params blob is larg
 - `encoding` does not apply (the method integrates L*); the combobox is insensitive.
 - Limitations:
   - The sign choice is ill-posed where `∇L* ≈ 0` (isoluminant regions). It is decided by rounding there, which can flip between CPU and GPU inputs.
-  - Whole image required: `modify_roi_in` requests the full image and tiling is disabled. Memory is about 30 floats per pixel, roughly 4 GB for a 33 MP image.
-  - CPU only. Time at full size is 35–47 s for 26–33 MP on 16 threads; the multigrid relaxation is memory bound.
+  - Whole image required: `modify_roi_in` requests the full image and tiling is disabled. Memory on the CPU is about 30 floats per pixel, roughly 4 GB for a 33 MP image. On the GPU it is 24 floats per pixel including the pipe's input and output buffers (`factor_cl` 6.5), 3.2 GB at 33 MP.
+  - When the image does not fit the device's memory budget, darktable runs the CPU path, because tiling is not allowed (tested with `resourcelevel=mini`, see below).
+  - Time at full size: about 43 s on the CPU (16 threads) and 2.2 s on the RTX 3090 for 33 MP. 95 % of the CPU time is the multigrid V-cycle; it is memory bound.
+- OpenCL: the same algorithm, kernel by kernel (`data/kernels/c2g.cl`, host sequence in `src/iop/c2g_cl_gradient.h`):
+  - Gauss–Seidel uses the same 4-colour ordering. Each colour is one launch, so the update order equals the CPU's.
+  - The level-1 Galerkin assembly gathers per coarse node instead of the CPU's row scatter, with the same summation order.
+  - Dot products use fixed work-group partials (256 × up to 1024 groups) in float, summed on the host in double.
+  - The GPU solver is deterministic. Its iteration counts equal the CPU's: 49 PCG iterations on DSC00057 for both.
 
 ## Validation
 
@@ -147,12 +153,48 @@ All differences are within 1e-4 except a few isolated STRESS pixels, under 0.001
 
 Through darktable-cli (colorin → c2g → colorout, CPU vs NVIDIA):
 
-| image | rtcpd | STRESS | STRESS enh. | gradient (CPU both) |
+| image | rtcpd | STRESS | STRESS enh. | gradient |
 |---|---|---|---|---|
-| ishihara | 2.1e-7 | 1.4e-6 | 1.1e-6 | 2.6e-6 |
-| DSCF5411 export | 1.6e-6 | 2.7e-4 | 4.4e-4 | 1.2e-3 |
+| ishihara | 2.1e-7 | 1.4e-6 | 1.1e-6 | 3.5e-6 |
+| DSCF5411 export | 1.6e-6 | 2.7e-4 | 4.4e-4 | 5.5e-4 |
 
-Gradient runs on the CPU in both cases. Its difference comes from colorin/colorout running on the GPU, whose ~1e-6 input differences the solver propagates (and, in isoluminant areas, the sign choice above); 0.005 % of pixels exceed 1e-4.
+All methods ran on the GPU in the NVIDIA case (``processed `c2g' on GPU`` in `-d perf`).
+
+#### Gradient method on OpenCL (`itests/itest_opencl_gradient.py`, `out/validation/opencl_gradient.txt`)
+
+**Acceptance criterion.** The criterion is looser than the 1e-4 maximum used for global and STRESS; it was set by the user:
+
+- mean |difference| < 1e-4;
+- 99.9th percentile < 1e-3;
+- max < 5e-3.
+
+Two things make the solver's output depend on float details:
+
+- The eigenvector angle is computed with `atan2`/`cos`/`sin`. darktable compiles kernels with `-cl-fast-relaxed-math` when `opencl_fast` is set, and NVIDIA's trig rounding differs from glibc anyway. Where λ⁺ ≈ λ⁻ the eigenvector is degenerate, so a rounding difference can flip it on isolated pixels.
+- CG amplifies small input differences into slightly different iterates.
+
+**Per stage.** `c2g_clrun` exposes each stage. The operator, multigrid and V-cycle stages take the CPU fields on every platform, so each stage is compared on identical inputs. Results over the 4 synthetic images and 2 raw exports (1200 px):
+
+| stage | CPU–pocl | CPU–NVIDIA |
+|---|---|---|
+| fields: c0, V, D, b (DIN99 and Lab) | mean ≤ 4e-8, max 1.0e-5 | mean ≤ 9e-7. Max 4.7e-3 on single pixels where the eigenvector flips (hue sweep, DSCF5411) |
+| operator `(I + τGᵀDG)x` | bit-identical | bit-identical |
+| dot products (compared as float32) | identical | identical |
+| multigrid stencils, all levels | bit-identical | bit-identical |
+| one V-cycle | bit-identical | ≤ 3e-7 relative |
+
+**End to end** (`gradient` mode). Five parameter sets: DIN99 default, Lab, isotropic, Eq. 3, and scale 0.25 with σ 4. Over all six images, CPU–pocl max is 3.2e-6. CPU–NVIDIA:
+
+| image | mean | p99.9 | max |
+|---|---|---|---|
+| synthetic (worst: hue sweep, scale 0.25) | 7.2e-6 | 9.4e-4 | 3.3e-3 |
+| DSCF5411 export (worst: Lab) | 4.3e-7 | 2.2e-5 | 1.0e-3 |
+| DSC00057 export (worst: scale 0.25) | 3.0e-7 | 4.9e-5 | 2.2e-3 |
+| DSC00057 full size 7032×4688, same input, defaults | 1.2e-6 | 4.6e-5 | 1.9e-3 |
+
+**Full-size darktable exports.** The full-size exports from the consistency test differ by up to 5.8e-2 between CPU and GPU, at about 30–60 pixels per image. The same pixels differ equally in the luminance-only export (strength 0), so these differences come from the raw modules upstream of c2g, not from the solver.
+
+**Fallback** (`TestGradientFallback`). With `resourcelevel=mini` (200 MB of device memory) and a 2400 px input, darktable runs the gradient on the CPU. The result matches the CPU-only export: mean 6.6e-7, max 1.0e-3, the same upstream difference as above.
 
 pocl through darktable does not work on this machine. darktable's image allocation on the pocl device fails (`CL_INVALID_OPERATION` in `copy_host_to_device`), and its CPU fallback then gives wrong colours. This happens with only stock modules too (sigmoid alone: max difference 0.84 vs CPU), so it is a darktable/pocl issue, not a c2g one. pocl is therefore covered at kernel level only.
 
@@ -165,6 +207,8 @@ Full-size export vs `--width 800 --hq false` (the reduced pipe darktable uses fo
 | DSC00057 (7032×4688) | 0.0012 / 0.0003 | 0.0196 / 0.0061 | 0.0035 / 0.0020 |
 | DSCF5282 (6240×4160) | 0.0010 / 0.0003 | 0.0235 / 0.0110 | 0.0028 / 0.0014 |
 | DSCF5411 (6240×4160) | 0.0016 / 0.0005 | 0.0222 / 0.0075 | 0.0041 / 0.0024 |
+
+The gradient on the GPU (`TestConsistencyGPU`, `out/validation/consistency_gpu.txt`) gives the same MADs to four decimals.
 
 rtcpd and gradient are consistent. STRESS's residual is mostly sampling noise (it falls to 0.0045–0.0085 after an 8 px blur), plus a full-size output that is darker by 0.2–0.6 L*. With more pixels per envelope, the min/max spread is larger. This is inherent to the method; it is visible only when comparing at the same size.
 
@@ -185,13 +229,18 @@ DSC00057.ARW (7032×4688, 33 MP); Ryzen 7 5800X (16 threads), RTX 3090.
 
 | method | CPU: c2g / whole pipe [s] | GPU: c2g / whole pipe [s] |
 |---|---|---|
-| global rtcpd | 0.23 / 1.23 | 0.01 / 0.41 |
-| global gcs | 0.23 / 1.22 | 0.01 / 0.40 |
-| STRESS (radius 300, 4 samples, 10 iterations) | 3.73 / 4.72 | 0.24 / 0.64 |
-| STRESS, enhance shadows | 3.72 / 4.83 | 0.24 / 0.64 |
-| gradient | 42.5 / 43.4 | 42.6 (CPU) / 43.1 |
+| global rtcpd | 0.23 / 1.26 | 0.01 / 0.40 |
+| global gcs | 0.25 / 1.24 | 0.01 / 0.40 |
+| STRESS (radius 300, 4 samples, 10 iterations) | 3.80 / 4.79 | 0.25 / 0.65 |
+| STRESS, enhance shadows | 3.81 / 4.79 | 0.24 / 0.64 |
+| gradient | 43.3 / 44.3 | 2.16 / 2.56 |
 
-The global estimate runs only on the preview pipe when the button is pressed; it is not part of these times. On the 26 MP Fuji raws the gradient takes 28–30 s.
+The global estimate runs only on the preview pipe when the button is pressed; it is not part of these times. On the 26 MP Fuji raws, a full export with the gradient takes 32–34 s on the CPU and 4.7–4.8 s on the GPU (whole darktable-cli run, from the consistency test). CPU profile of the gradient on DSC00057 (`out/validation/gradient_profile_cpu.txt`):
+
+- fields: 0.6 s;
+- multigrid build: 0.2 s;
+- one V-cycle: 0.7 s;
+- 4 implicit steps of 16/12/11/10 PCG iterations: 42 s.
 
 ### GUI smoke test (`gui_smoke.sh`, `screenshots/`)
 
@@ -203,6 +252,8 @@ darktable runs under Xvfb with `--configdir /tmp/dt-c2g-gui --library :memory:` 
 4. `04`: STRESS.
 5. `05`: gradient.
 6. `06`: strength 0.
+
+With `C2G_GUI_OPENCL=1` the log shows the full pipe processing c2g on the GPU for every method; the gradient takes 0.13 s at 1097×731. The preview pipe stays on the CPU (0.5 s for the gradient), because darktable's default `opencl_device_priority` keeps the preview off the first GPU.
 
 The log confirms that both estimates went through the preview-pipe handshake (`[c2g] estimated weights (method 1): 1.0000 0.0000 0.0000`; GcsDecolor gives the same weights on this sunset image).
 

@@ -10,8 +10,10 @@ difference 0.84), so pocl is only tested at the kernel level.
 
 Inputs are float TIFFs (a synthetic image and a colour export of a raw), so
 the darktable pipe is colorin -> c2g -> colorout and differences come from
-c2g. The gradient method has no OpenCL path: it runs on the CPU in every
-case. Writes tools/c2g/out/validation/opencl.txt.
+c2g. The gradient method runs on the GPU too (src/iop/c2g_cl_gradient.h; its
+stages are tested in itest_opencl_gradient.py); when the image does not fit
+the device darktable falls back to the CPU path (TestGradientFallback).
+Writes tools/c2g/out/validation/opencl.txt.
 """
 import os
 import re
@@ -49,6 +51,8 @@ METHODS = {
     "gradient": dict(method="gradient"),
 }
 TOL = 1e-4
+# gradient method (user decision): mean < 1e-4, p99.9 < 1e-3, max < 5e-3
+GRAD_TOL = (1e-4, 1e-3, 5e-3)
 PROC_RE = re.compile(r"processed `c2g' on (\w+)")
 LINES = []
 
@@ -135,17 +139,44 @@ class TestDarktable(OpenCLCase):
                     f"cpu-nvidia max {d.max():.2e}, >{TOL:g}: {100 * (d > TOL).mean():.3f}%  "
                     + "export s: " + " ".join(f"{k} {v:.1f}" for k, v in times.items()) + "\n")
                 with self.subTest(image=name, method=mtag):
+                    self.assertEqual(where["nvidia"], "GPU", "c2g did not run on the GPU")
                     if mtag.startswith("gradient"):
-                        self.assertEqual(where["nvidia"], "CPU")
-                        # CPU solver on inputs that differ by ~1e-6 (colorin on the GPU)
-                        self.assertLess(np.abs(d).mean(), 1e-4)
+                        self.assertLess(d.mean(), GRAD_TOL[0])
+                        self.assertLess(np.percentile(d, 99.9), GRAD_TOL[1])
+                        self.assertLess(d.max(), GRAD_TOL[2])
+                        # the GPU solver is deterministic
+                        again, _ = dtcli.export(src, x, os.path.join(self.dir, f"{name}_{mtag}_nvidia2.tif"),
+                                                opencl=True, extra_conf=DEVICES["nvidia"]["conf"])
+                        self.assertEqual(float(np.abs(again[..., :3] - outs["nvidia"]).max()), 0.0)
+                    elif mtag.startswith("rtcpd"):
+                        self.assertLess(d.max(), TOL)
                     else:
-                        self.assertEqual(where["nvidia"], "GPU", "c2g did not run on the GPU")
-                        if mtag.startswith("rtcpd"):
-                            self.assertLess(d.max(), TOL)
-                        else:
-                            self.assertLess((d > TOL).mean(), 0.005)
+                        self.assertLess((d > TOL).mean(), 0.005)
 
+
+class TestGradientFallback(OpenCLCase):
+    """With 200 MB of device memory (resourcelevel=mini) the gradient method
+    does not fit the GPU and cannot tile: darktable runs the CPU path."""
+
+    def test_fallback(self):
+        raw = os.path.join(dtcli.RAWS, "DSCF5411.RAF")
+        if not os.path.exists(raw):
+            self.skipTest("no raw")
+        x0 = xmp.c2g_xmp(os.path.join(self.dir, "fb_off.xmp"), enabled=False)
+        col, _ = dtcli.export(raw, x0, os.path.join(self.dir, "fb_color.tif"), width=2400, hq=False)
+        src = os.path.join(self.dir, "fb_color_lin.tif")
+        tifffile.imwrite(src, col[..., :3].astype(np.float32))
+        x = xmp.c2g_xmp(os.path.join(self.dir, "fb_gradient.xmp"), auto_presets_applied=True, method="gradient")
+        cpu, _ = dtcli.export(src, x, os.path.join(self.dir, "fb_cpu.tif"), opencl=False)
+        conf = DEVICES["nvidia"]["conf"] + ("resourcelevel=mini",)
+        gpu, log = dtcli.export(src, x, os.path.join(self.dir, "fb_mini.tif"), opencl=True, extra_conf=conf,
+                                debug=("perf",))
+        where = ",".join(sorted(set(PROC_RE.findall(log)))) or "?"
+        d = np.abs(cpu[..., :3] - gpu[..., :3])
+        LINES.append(f"fallback   DSCF5411  gradient 2400px resourcelevel=mini: c2g ran on {where}, "
+                     f"cpu-mini max {d.max():.2e} mean {d.mean():.2e}\n")
+        self.assertEqual(where, "CPU")
+        self.assertLess(d.mean(), 1e-4)
 
 if __name__ == "__main__":
     unittest.main()

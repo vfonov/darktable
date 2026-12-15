@@ -37,6 +37,7 @@
 #include "iop/iop_api.h"
 
 #include "iop/c2g_core.h"
+#include "iop/c2g_cl_gradient.h"
 
 #include <gtk/gtk.h>
 #include <stdlib.h>
@@ -102,6 +103,7 @@ typedef dt_iop_c2g_params_t dt_iop_c2g_data_t;
 typedef struct dt_iop_c2g_global_data_t
 {
   int kernel_global, kernel_encode, kernel_stress;
+  int kernel_grad[C2G_K_COUNT]; // gradient method, see c2g_cl_gradient.h
   float *lut_cos, *lut_sin; // STRESS golden-angle tables (host copy)
 } dt_iop_c2g_global_data_t;
 
@@ -200,10 +202,9 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_c2g_data_t *d = piece->data;
   if(d->method == C2G_GRADIENT)
   {
-    // the gradient solver needs the whole image: it cannot be tiled
+    // the gradient solver needs the whole image: it cannot be tiled. When
+    // it does not fit the device the pipe falls back to process().
     piece->process_tiling_ready = FALSE;
-    // and it has no OpenCL path yet
-    piece->process_cl_ready = FALSE;
   }
 }
 
@@ -266,11 +267,27 @@ void tiling_callback(dt_iop_module_t *self,
   }
   else if(d->method == C2G_GRADIENT)
   {
-    // about 30 floats per pixel at the peak (fields, solver, multigrid);
-    // not tiled, see commit_params
+    // CPU: about 30 floats per pixel at the peak (fields, solver,
+    // multigrid). OpenCL (c2g_cl_gradient.h): input and output 8, fields 10
+    // while the metric planes are alive, solver 16 (c, D, b, t, PCG r p q,
+    // multigrid diagonal, x and r, coarse levels 4): 24 floats per pixel.
+    // Not tiled, see commit_params.
     tiling->factor = 7.5f;
-    tiling->factor_cl = 7.5f;
+    tiling->factor_cl = 6.5f;
   }
+}
+
+static void _gradient_params(const dt_iop_c2g_data_t *d, const float m[3][3], c2g_gradient_params_t *gp)
+{
+  c2g_gradient_params_init(gp, m);
+  gp->strength = d->grad_strength;
+  gp->sigma = d->grad_sigma;
+  gp->steps = d->grad_iterations;
+  gp->radius = d->grad_radius;
+  gp->metric = d->grad_metric == DT_C2G_METRIC_LAB ? C2G_METRIC_LAB : C2G_METRIC_DIN99;
+  gp->magnitude = d->grad_magnitude;
+  gp->diffusion = d->grad_diffusion;
+  gp->stride = 4;
 }
 
 static void _estimate_on_preview(dt_iop_module_t *self,
@@ -364,15 +381,7 @@ void process(dt_iop_module_t *self,
   else
   {
     c2g_gradient_params_t gp;
-    c2g_gradient_params_init(&gp, m);
-    gp.strength = d->grad_strength;
-    gp.sigma = d->grad_sigma;
-    gp.steps = d->grad_iterations;
-    gp.radius = d->grad_radius;
-    gp.metric = d->grad_metric == DT_C2G_METRIC_LAB ? C2G_METRIC_LAB : C2G_METRIC_DIN99;
-    gp.magnitude = d->grad_magnitude;
-    gp.diffusion = d->grad_diffusion;
-    gp.stride = 4;
+    _gradient_params(d, m, &gp);
     if(c2g_gradient(in, gray, roi, &gp))
     {
       dt_control_log(_("color to gray: out of memory"));
@@ -402,6 +411,53 @@ void process(dt_iop_module_t *self,
 }
 
 #ifdef HAVE_OPENCL
+/* backend of c2g_cl_gradient.h on darktable's OpenCL wrappers */
+typedef struct _c2g_dtcl_t
+{
+  int devid;
+  const int *kernels;
+} _c2g_dtcl_t;
+
+static void *_dtcl_alloc(void *c, const size_t bytes)
+{
+  return dt_opencl_alloc_device_buffer(((_c2g_dtcl_t *)c)->devid, bytes);
+}
+
+static void _dtcl_release(void *c, void *mem)
+{
+  dt_opencl_release_mem_object(mem);
+}
+
+static int _dtcl_write(void *c, void *mem, const void *host, const size_t bytes)
+{
+  return dt_opencl_write_buffer_to_device(((_c2g_dtcl_t *)c)->devid, (void *)host, mem, 0, bytes, TRUE);
+}
+
+static int _dtcl_read(void *c, void *mem, void *host, const size_t bytes)
+{
+  return dt_opencl_read_buffer_from_device(((_c2g_dtcl_t *)c)->devid, host, mem, 0, bytes, TRUE);
+}
+
+static int _dtcl_run(void *c, const int kernel, const size_t gx, const size_t gy, const size_t *local,
+                     const int nargs, const c2g_cl_arg_t *args)
+{
+  const _c2g_dtcl_t *b = c;
+  const int devid = b->devid, k = b->kernels[kernel];
+  for(int i = 0; i < nargs; i++)
+  {
+    const cl_int err = dt_opencl_set_kernel_args(devid, k, i, CLWRAP(args[i].size, args[i].ptr));
+    if(err != CL_SUCCESS) return err;
+  }
+  if(local)
+  {
+    const size_t sizes[2] = { (gx + local[0] - 1) / local[0] * local[0],
+                              (gy + local[1] - 1) / local[1] * local[1] };
+    return dt_opencl_enqueue_kernel_2d_with_local(devid, k, sizes, local);
+  }
+  const size_t sizes[2] = { ROUNDUPDWD(gx, devid), ROUNDUPDHT(gy, devid) };
+  return dt_opencl_enqueue_kernel_2d(devid, k, sizes);
+}
+
 int process_cl(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece,
                cl_mem dev_in,
@@ -450,7 +506,23 @@ int process_cl(dt_iop_module_t *self,
                                             CLARG(strength));
   }
 
-  // STRESS (the gradient method is CPU only, see commit_params)
+  if(d->method == C2G_GRADIENT)
+  {
+    // roi_in is the whole image at buffer scale (modify_roi_in)
+    c2g_gradient_params_t gp;
+    _gradient_params(d, m, &gp);
+    const _c2g_dtcl_t ctx = { devid, gd->kernel_grad };
+    const c2g_cl_backend_t B = { (void *)&ctx, _dtcl_alloc, _dtcl_release, _dtcl_write, _dtcl_read, _dtcl_run };
+    const float scale = _buffer_scale(piece, roi_in);
+    const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
+    err = c2g_cl_gradient(&B, dev_in, dev_out, W, H, wo, ho, dx, dy, scale, &gp, yrow, strength);
+    dt_print(DT_DEBUG_PERF, "[c2g] gradient (OpenCL) %dx%d scale %.4f: %d PCG iterations, residual %.2e",
+             W, H, scale, gp.iterations, gp.residual);
+    // -1: a device buffer could not be allocated
+    return err == -1 ? CL_MEM_OBJECT_ALLOCATION_FAILURE : err;
+  }
+
+  // STRESS
   cl_mem dev_enc = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 3 * W * H);
   cl_mem dev_cos = dt_opencl_alloc_device_buffer(devid, sizeof(float) * C2G_STRESS_ANGLE_PRIME);
   cl_mem dev_sin = dt_opencl_alloc_device_buffer(devid, sizeof(float) * C2G_STRESS_ANGLE_PRIME);
@@ -498,6 +570,8 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_global = dt_opencl_create_kernel(program, "c2g_global");
   gd->kernel_encode = dt_opencl_create_kernel(program, "c2g_encode");
   gd->kernel_stress = dt_opencl_create_kernel(program, "c2g_stress");
+  for(int k = 0; k < C2G_K_COUNT; k++)
+    gd->kernel_grad[k] = dt_opencl_create_kernel(program, c2g_cl_kernel_names[k]);
   gd->lut_cos = dt_alloc_align_float(C2G_STRESS_ANGLE_PRIME);
   gd->lut_sin = dt_alloc_align_float(C2G_STRESS_ANGLE_PRIME);
   if(gd->lut_cos && gd->lut_sin) c2g_stress_luts(gd->lut_cos, gd->lut_sin);
@@ -509,6 +583,7 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_global);
   dt_opencl_free_kernel(gd->kernel_encode);
   dt_opencl_free_kernel(gd->kernel_stress);
+  for(int k = 0; k < C2G_K_COUNT; k++) dt_opencl_free_kernel(gd->kernel_grad[k]);
   dt_free_align(gd->lut_cos);
   dt_free_align(gd->lut_sin);
   free(self->data);

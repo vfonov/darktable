@@ -1,11 +1,12 @@
-"""Preview/export consistency and tiling on the test raws (darktable-cli, CPU).
+"""Preview/export consistency and tiling on the test raws (darktable-cli, CPU;
+TestConsistencyGPU repeats the gradient case on the NVIDIA device).
 
 Full-size export, area-downsampled, vs an export at --width 800 --hq false
 (the pipe runs at the reduced scale, as the preview does). darktable's own
 reduced-size pipe differs from area downsampling (plain luminance already
 gives MAD ~0.01 L*/100), so the test compares the c2g effect,
 L*(method) - L*(luminance), between the two scales. Results are written to
-tools/c2g/out/validation/consistency.txt.
+tools/c2g/out/validation/consistency.txt (consistency_gpu.txt).
 """
 import os
 import time
@@ -40,6 +41,11 @@ def L(img):
 
 
 class TestConsistency(unittest.TestCase):
+    report = REPORT
+    cases = CASES
+    methods = ("rtcpd", "stress", "gradient")
+    export_kw = {}
+
     @classmethod
     def setUpClass(cls):
         dtcli.reset_configdir()
@@ -49,7 +55,7 @@ class TestConsistency(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        with open(REPORT, "w") as f:
+        with open(cls.report, "w") as f:
             f.write("preview/export consistency, effect = L*(method) - L*(luminance), units L*/100\n")
             f.write("".join(cls.lines))
 
@@ -57,9 +63,10 @@ class TestConsistency(unittest.TestCase):
         name = os.path.splitext(os.path.basename(raw))[0]
         x = xmp.c2g_xmp(os.path.join(OUT, f"{name}_{tag}.xmp"), **kw)
         t0 = time.time()
-        full, _ = dtcli.export(raw, x, os.path.join(OUT, f"{name}_{tag}_full.tif"))
+        full, _ = dtcli.export(raw, x, os.path.join(OUT, f"{name}_{tag}_full.tif"), **self.export_kw)
         t1 = time.time()
-        small, _ = dtcli.export(raw, x, os.path.join(OUT, f"{name}_{tag}_small.tif"), width=800, hq=False)
+        small, _ = dtcli.export(raw, x, os.path.join(OUT, f"{name}_{tag}_small.tif"), width=800, hq=False,
+                                **self.export_kw)
         return full, small, t1 - t0
 
     def test_effect_consistent_across_scales(self):
@@ -67,11 +74,11 @@ class TestConsistency(unittest.TestCase):
             if not os.path.exists(raw):
                 self.skipTest(f"missing {raw}")
             name = os.path.basename(raw)
-            res = {tag: self.export_pair(raw, tag, kw) for tag, kw in CASES.items()}
+            res = {tag: self.export_pair(raw, tag, kw) for tag, kw in self.cases.items()}
             lf, ls, _ = res["luminance"]
             lfs = dtcli.resize_area(L(lf), *ls.shape[:2])
             lss = L(ls)
-            for tag in ("rtcpd", "stress", "gradient"):
+            for tag in self.methods:
                 f, s, t = res[tag]
                 ef = dtcli.resize_area(L(f), *s.shape[:2]) - lfs
                 es = L(s) - lss
@@ -85,6 +92,18 @@ class TestConsistency(unittest.TestCase):
                         self.assertLess(mad, lim)
                     if limb is not None:
                         self.assertLess(madb, limb)
+
+
+class TestConsistencyGPU(TestConsistency):
+    """The gradient method on the GPU (OpenCL solver), same limits."""
+    report = os.path.join(dtcli.TOOLS, "out", "validation", "consistency_gpu.txt")
+    cases = {k: CASES[k] for k in ("luminance", "gradient")}
+    methods = ("gradient",)
+    export_kw = dict(opencl=True, extra_conf=("clplatform_portablecomputinglanguage=FALSE",
+                                              "clplatform_nvidiacuda=TRUE"))
+
+    def export_pair(self, raw, tag, kw):
+        return super().export_pair(raw, f"{tag}_gpu", kw)
 
 
 class TestTiling(unittest.TestCase):

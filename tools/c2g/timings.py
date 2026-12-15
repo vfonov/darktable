@@ -3,8 +3,8 @@
 
 Each method is exported at full size (default pipeline, c2g appended) once on
 the CPU (--disable-opencl) and once with the NVIDIA device. The "took X secs"
-of the "processed `c2g'" line is the module's own time; the gradient method
-has no OpenCL path and runs on the CPU in both cases. A first warm-up export
+of the "processed `c2g'" line is the module's own time; all methods,
+including the gradient, run on the GPU in the gpu case. A first warm-up export
 per device compiles the OpenCL kernels and is not counted.
 Writes out/validation/timings.txt.
 """

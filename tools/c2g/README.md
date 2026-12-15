@@ -15,6 +15,7 @@ Upstream files changed outside the new files:
 - `src/iop/CMakeLists.txt`: one `add_iop(c2g "c2g.c")`.
 - `src/common/iop_order.c`: c2g is placed right before `colisa` in all five order tables (after filmic/sigmoid, and after lut3d in v3.0/v5.0), plus one `_insert_before` for legacy-order migration.
 - `data/kernels/programs.conf`: one line, `c2g.cl 42`. darktable only compiles kernels listed there.
+- `src/libs/modulegroups.c`: `AM("c2g")` in the four built-in module layouts (next to monochrome, or in the color group for scene-referred). The layouts are fixed name lists, so without it the module is reachable only through search.
 
 ## Build and run
 

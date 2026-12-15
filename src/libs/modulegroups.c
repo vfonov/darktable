@@ -1603,6 +1603,7 @@ void init_presets(dt_lib_module_t *self)
   AM("colorharmonizer");
   AM("lut3d");
   AM("monochrome");
+  AM("c2g");
   AM("profile");
   AM("primaries");
   AM("gamma");
@@ -1680,6 +1681,7 @@ void init_presets(dt_lib_module_t *self)
   SMG(C_("modulegroup", "effects"), "effect");
   AM("borders");
   AM("monochrome");
+  AM("c2g");
   AM("retouch");
   AM("sharpen");
   AM("vignette");
@@ -1711,6 +1713,7 @@ void init_presets(dt_lib_module_t *self)
   AM("colorcorrection");
   AM("colorzones");
   AM("monochrome");
+  AM("c2g");
   AM("velvia");
 
   SMG(C_("modulegroup", "correct"), "correct");
@@ -1767,6 +1770,7 @@ void init_presets(dt_lib_module_t *self)
   AM("colorequal");
   AM("colorharmonizer");
   AM("primaries");
+  AM("c2g");
 
   SMG(C_("modulegroup", "correct"), "correct");
   AM("cacorrect");

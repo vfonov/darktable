@@ -124,8 +124,9 @@ static double now_ms(void)
 static void usage(void)
 {
   fprintf(stderr,
-          "usage: c2g_cli --method none|luminance|global|gcs [options] in.tif out.tif\n"
+          "usage: c2g_cli --method none|luminance|global|gcs|poly [options] in.tif out.tif\n"
           "  global (= rtcpd): Lu/Xu/Jia real-time bimodal energy; gcs: GcsDecolor2\n"
+          "  poly: 9-term polynomial model as in OpenCV cv::decolor (min-max normalised)\n"
           "  --strength S         blend luminance (0) -> method (1), default 1\n"
           "  --encoding E         linear|perceptual, default perceptual\n"
           "  --input-transfer T   auto|linear|srgb (auto: float=linear, int=srgb)\n"
@@ -205,6 +206,18 @@ int main(int argc, char **argv)
     c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
     printf("weights=%.6f,%.6f,%.6f objective=%.9g npairs=%d\n", gp.weights[0], gp.weights[1], gp.weights[2],
            gp.objective, gp.npairs);
+  }
+  else if(!strcmp(method, "poly"))
+  {
+    c2g_poly_params_t pp;
+    c2g_poly_params_init(&pp, encoding, c2g_srgb_to_xyz_d65);
+    pp.stride = 3;
+    c2g_poly_estimate(img.rgb, img.width, img.height, &pp);
+    c2g_poly_apply(img.rgb, gray, npix, &pp, 1);
+    c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
+    printf("poly_weights=");
+    for(int t = 0; t < C2G_POLY_NTERMS; t++) printf("%s%.6g", t ? "," : "", pp.weights[t]);
+    printf(" iterations=%d\n", pp.iterations);
   }
   else
     die("unknown method", method);

@@ -378,6 +378,37 @@ static void test_global_deterministic(void)
   free(img);
 }
 
+static void test_poly_terms(void)
+{
+  /* OpenCV order: r outer, g, b inner, 0 < r+g+b <= 2 */
+  int e[C2G_POLY_NTERMS][3];
+  CHECK(c2g_poly_terms(e) == 9);
+  const int expect[9][3] = { { 0, 0, 1 }, { 0, 0, 2 }, { 0, 1, 0 }, { 0, 1, 1 }, { 0, 2, 0 },
+                             { 1, 0, 0 }, { 1, 0, 1 }, { 1, 1, 0 }, { 2, 0, 0 } };
+  CHECK(memcmp(e, expect, sizeof(expect)) == 0);
+}
+
+static void test_poly_isoluminant_and_deterministic(void)
+{
+  const int w = 128, h = 64, stride = 3;
+  c2g_colorspace_t cs;
+  c2g_colorspace_init(&cs, c2g_srgb_to_xyz_d65);
+  float *img = make_isoluminant(w, h, stride, &cs);
+  c2g_poly_params_t p1, p2;
+  c2g_poly_params_init(&p1, 1, c2g_srgb_to_xyz_d65);
+  c2g_poly_params_init(&p2, 1, c2g_srgb_to_xyz_d65);
+  c2g_poly_estimate(img, w, h, &p1);
+  c2g_poly_estimate(img, w, h, &p2);
+  CHECK(memcmp(p1.weights, p2.weights, sizeof(p1.weights)) == 0);
+  CHECK(p1.iterations >= 1 && p1.iterations <= 16);
+  float *gray = malloc(sizeof(float) * w * h);
+  c2g_poly_apply(img, gray, (size_t)w * h, &p1, 1);
+  /* min-max normalised (in the encoded domain): two colours -> 0 and 1 */
+  CHECK_NEAR(fabsf(c2g_srgb_oetf(gray[0]) - c2g_srgb_oetf(gray[w - 1])), 1.0, 1e-5);
+  free(gray);
+  free(img);
+}
+
 int main(void)
 {
   RUN(test_srgb_transfer);
@@ -396,6 +427,8 @@ int main(void)
   RUN(test_global_isoluminant_not_flat);
   RUN(test_global_apply_weighted_sum);
   RUN(test_global_deterministic);
+  RUN(test_poly_terms);
+  RUN(test_poly_isoluminant_and_deterministic);
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

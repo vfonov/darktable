@@ -492,3 +492,291 @@ C2G_INLINE void c2g_global_apply(const float *rgb, float *gray, const size_t npi
     gray[k] = c2g_decode(enc, g);
   }
 }
+
+/* ------------------------------------------------------------------------ */
+/* Optional 2nd-order polynomial global model (Lu, Xu & Jia, ICCP 2012 /    */
+/* IJCV 2014), ported from OpenCV's cv::decolor (modules/photo/src/          */
+/* contrast_preserve.{cpp,hpp}): 9 terms R^r G^g B^b with 0 < r+g+b <= 2,   */
+/* weak-order alpha, sigma = 0.02, at most 16 fixed-point iterations, tol    */
+/* 1e-4 on the energy, output min-max normalised. Differences: the input is */
+/* area-averaged (OpenCV: bilinear) when h + w > 800, and the 9x9 normal     */
+/* system is solved with a pseudo-inverse (OpenCV: DECOMP_NORMAL), which    */
+/* also handles neutral input where the system is singular.                 */
+/* Core/CLI only: the darktable module exposes the linear models.            */
+/* ------------------------------------------------------------------------ */
+
+#define C2G_POLY_NTERMS 9
+
+typedef struct c2g_poly_params_t
+{
+  int encoding;
+  int stride;
+  c2g_colorspace_t cs;
+  double weights[C2G_POLY_NTERMS];
+  int iterations;
+} c2g_poly_params_t;
+
+C2G_INLINE int c2g_poly_terms(int e[C2G_POLY_NTERMS][3])
+{
+  int n = 0;
+  for(int r = 0; r <= 2; r++)
+    for(int g = 0; g <= 2; g++)
+      for(int b = 0; b <= 2; b++)
+        if(r + g + b > 0 && r + g + b <= 2)
+        {
+          e[n][0] = r;
+          e[n][1] = g;
+          e[n][2] = b;
+          n++;
+        }
+  return n;
+}
+
+C2G_INLINE void c2g_poly_params_init(c2g_poly_params_t *p, const int encoding, const float rgb_to_xyz[3][3])
+{
+  memset(p, 0, sizeof(*p));
+  p->encoding = encoding;
+  p->stride = 3;
+  c2g_colorspace_init(&p->cs, rgb_to_xyz);
+}
+
+/* OpenCV's gradient: d(x) = I(x) - I(x+1), 0 on the last column (row);
+ * output: all x-derivatives, then all y-derivatives (2 n values) */
+C2G_INLINE void c2g__poly_gradvec(const double *im, const int w, const int h, double *out)
+{
+  const size_t n = (size_t)w * h;
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+    {
+      const size_t i = (size_t)y * w + x;
+      out[i] = x + 1 < w ? im[i] - im[i + 1] : 0.0;
+      out[n + i] = y + 1 < h ? im[i] - im[i + w] : 0.0;
+    }
+}
+
+/* Moore-Penrose pseudo-inverse of a symmetric 9x9 matrix (cyclic Jacobi) */
+C2G_INLINE void c2g__pinv_sym9(const double A[9][9], double Ainv[9][9])
+{
+  double a[9][9], v[9][9];
+  memcpy(a, A, sizeof(a));
+  for(int i = 0; i < 9; i++)
+    for(int j = 0; j < 9; j++) v[i][j] = i == j;
+  for(int sweep = 0; sweep < 100; sweep++)
+  {
+    double off = 0.0;
+    for(int i = 0; i < 9; i++)
+      for(int j = i + 1; j < 9; j++) off += a[i][j] * a[i][j];
+    if(off < 1e-30) break;
+    for(int p = 0; p < 9; p++)
+      for(int q = p + 1; q < 9; q++)
+      {
+        if(fabs(a[p][q]) < 1e-300) continue;
+        const double theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+        const double t = (theta >= 0 ? 1.0 : -1.0) / (fabs(theta) + sqrt(theta * theta + 1.0));
+        const double c = 1.0 / sqrt(t * t + 1.0), s = t * c;
+        for(int k = 0; k < 9; k++)
+        {
+          const double akp = a[k][p], akq = a[k][q];
+          a[k][p] = c * akp - s * akq;
+          a[k][q] = s * akp + c * akq;
+        }
+        for(int k = 0; k < 9; k++)
+        {
+          const double apk = a[p][k], aqk = a[q][k];
+          a[p][k] = c * apk - s * aqk;
+          a[q][k] = s * apk + c * aqk;
+        }
+        for(int k = 0; k < 9; k++)
+        {
+          const double vkp = v[k][p], vkq = v[k][q];
+          v[k][p] = c * vkp - s * vkq;
+          v[k][q] = s * vkp + c * vkq;
+        }
+      }
+  }
+  double emax = 0.0;
+  for(int i = 0; i < 9; i++) emax = fmax(emax, fabs(a[i][i]));
+  const double cut = emax * 1e-12;
+  for(int i = 0; i < 9; i++)
+    for(int j = 0; j < 9; j++)
+    {
+      double s = 0.0;
+      for(int k = 0; k < 9; k++)
+        if(fabs(a[k][k]) > cut) s += v[i][k] * v[j][k] / a[k][k];
+      Ainv[i][j] = s;
+    }
+}
+
+C2G_INLINE void c2g_poly_estimate(const float *rgb, const int w, const int h, c2g_poly_params_t *p)
+{
+  const int stride = p->stride > 0 ? p->stride : 3;
+  int ow = w, oh = h;
+  float *small = NULL;
+  if(w + h > 800)
+  {
+    const double sf = 800.0 / (w + h);
+    ow = (int)floor(w * sf + 0.5);
+    oh = (int)floor(h * sf + 0.5);
+  }
+  small = (float *)malloc(sizeof(float) * 3 * (size_t)ow * oh);
+  if(ow == w && oh == h)
+    for(size_t k = 0; k < (size_t)w * h; k++)
+      for(int c = 0; c < 3; c++) small[3 * k + c] = rgb[k * stride + c];
+  else
+    c2g_downsample_area(rgb, w, h, stride, ow, oh, small);
+
+  const size_t n = (size_t)ow * oh, m = 2 * n;
+  double *ch = (double *)malloc(sizeof(double) * n * 4);
+  double *lab_grad = (double *)malloc(sizeof(double) * m * 3);
+  double *cg = (double *)malloc(sizeof(double) * m);
+  double *alf = (double *)malloc(sizeof(double) * m);
+  double *P = (double *)malloc(sizeof(double) * m * C2G_POLY_NTERMS);
+  double *tmpg = (double *)malloc(sizeof(double) * m * 3);
+
+  /* colour gradient magnitude in CIELAB / 100 */
+  for(int c = 0; c < 3; c++)
+  {
+    for(size_t i = 0; i < n; i++)
+    {
+      float lab[3];
+      c2g_rgb_to_lab(&p->cs, small + 3 * i, lab);
+      ch[i] = lab[c];
+    }
+    c2g__poly_gradvec(ch, ow, oh, lab_grad + c * m);
+  }
+  for(size_t i = 0; i < m; i++)
+    cg[i] = sqrt(lab_grad[i] * lab_grad[i] + lab_grad[m + i] * lab_grad[m + i]
+                 + lab_grad[2 * m + i] * lab_grad[2 * m + i])
+            / 100.0;
+
+  /* encoded channels: ch[0..n) R, [n..2n) G, [2n..3n) B */
+  double *R = ch, *G = ch + n, *B = ch + 2 * n, *cur = ch + 3 * n;
+  for(size_t i = 0; i < n; i++)
+  {
+    R[i] = c2g_encode(p->encoding, small[3 * i + 0]);
+    G[i] = c2g_encode(p->encoding, small[3 * i + 1]);
+    B[i] = c2g_encode(p->encoding, small[3 * i + 2]);
+  }
+
+  /* weak order: +1 if all channel gradients > 0.05, -1 if all < -0.05 */
+  c2g__poly_gradvec(R, ow, oh, tmpg);
+  c2g__poly_gradvec(G, ow, oh, tmpg + m);
+  c2g__poly_gradvec(B, ow, oh, tmpg + 2 * m);
+  for(size_t i = 0; i < m; i++)
+  {
+    const double a = tmpg[i], b = tmpg[m + i], c = tmpg[2 * m + i];
+    alf[i] = (a > 0.05 && b > 0.05 && c > 0.05) - (a < -0.05 && b < -0.05 && c < -0.05);
+  }
+
+  /* gradients of the polynomial terms */
+  int e[C2G_POLY_NTERMS][3];
+  c2g_poly_terms(e);
+  for(int t = 0; t < C2G_POLY_NTERMS; t++)
+  {
+    for(size_t i = 0; i < n; i++)
+      cur[i] = (float)(pow(R[i], e[t][0]) * pow(G[i], e[t][1]) * pow(B[i], e[t][2]));
+    c2g__poly_gradvec(cur, ow, oh, P + t * m);
+  }
+
+  /* A = P P^T and its pseudo-inverse */
+  double A[9][9], Ainv[9][9];
+  for(int i = 0; i < 9; i++)
+    for(int j = 0; j <= i; j++)
+    {
+      double s = 0.0;
+      for(size_t k = 0; k < m; k++) s += P[i * m + k] * P[j * m + k];
+      A[i][j] = A[j][i] = s;
+    }
+  c2g__pinv_sym9(A, Ainv);
+
+  double wei[9];
+  for(int t = 0; t < 9; t++) wei[t] = (e[t][0] + e[t][1] + e[t][2] == 1) ? 0.33 : 0.0;
+
+  const double sigma = 0.02, tol = 1e-4;
+  const int max_iter = 15;
+  double E = 0.0, preE = INFINITY;
+  int iter = 0;
+  double *expterm = tmpg; /* reuse */
+  while(fabs(E - preE) > tol)
+  {
+    iter++;
+    preE = E;
+    double esum = 0.0;
+    for(size_t k = 0; k < m; k++)
+    {
+      double val = 0.0;
+      for(int t = 0; t < 9; t++) val += P[t * m + k] * wei[t];
+      const double tm = val - cg[k], tp = val + cg[k];
+      const double gpos = 0.5 * (1.0 + alf[k]) * exp(-0.5 * tm * tm / (sigma * sigma));
+      const double gneg = 0.5 * (1.0 - alf[k]) * exp(-0.5 * tp * tp / (sigma * sigma));
+      const double s = gpos + gneg;
+      expterm[k] = (gpos - gneg) / (s + (s == 0.0 ? 1.0 : 0.0));
+    }
+    double v[9];
+    for(int t = 0; t < 9; t++)
+    {
+      double s = 0.0;
+      for(size_t k = 0; k < m; k++) s += P[t * m + k] * cg[k] * expterm[k];
+      v[t] = s;
+    }
+    for(int i = 0; i < 9; i++)
+    {
+      double s = 0.0;
+      for(int j = 0; j < 9; j++) s += Ainv[i][j] * v[j];
+      wei[i] = s;
+    }
+    /* energy as in OpenCV's energyCalcu (note: divides by sigma, not 2 sigma^2) */
+    for(size_t k = 0; k < m; k++)
+    {
+      double val = 0.0;
+      for(int t = 0; t < 9; t++) val += P[t * m + k] * wei[t];
+      const double tm = val - cg[k], tp = val + cg[k];
+      esum += c2g__neglog_sum_exp(tm * tm / sigma, tp * tp / sigma);
+    }
+    E = esum / (double)m;
+    if(iter > max_iter) break;
+  }
+  memcpy(p->weights, wei, sizeof(wei));
+  p->iterations = iter;
+  free(tmpg); free(P); free(alf); free(cg); free(lab_grad); free(ch); free(small);
+}
+
+/* gray (linear) = decode(poly(encoded rgb)), optionally min-max normalised in
+ * the encoded domain as OpenCV does */
+C2G_INLINE void c2g_poly_apply(const float *rgb, float *gray, const size_t npix, const c2g_poly_params_t *p,
+                               const int normalize)
+{
+  const int stride = p->stride > 0 ? p->stride : 3, enc = p->encoding;
+  int e[C2G_POLY_NTERMS][3];
+  c2g_poly_terms(e);
+  float gmin = INFINITY, gmax = -INFINITY;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(min : gmin) reduction(max : gmax)
+#endif
+  for(size_t k = 0; k < npix; k++)
+  {
+    const float *px = rgb + k * stride;
+    double pw[3][3];
+    for(int c = 0; c < 3; c++)
+    {
+      const double x = c2g_encode(enc, px[c]);
+      pw[c][0] = 1.0;
+      pw[c][1] = x;
+      pw[c][2] = x * x;
+    }
+    double g = 0.0;
+    for(int t = 0; t < C2G_POLY_NTERMS; t++) g += p->weights[t] * pw[0][e[t][0]] * pw[1][e[t][1]] * pw[2][e[t][2]];
+    gray[k] = (float)g;
+    gmin = fminf(gmin, gray[k]);
+    gmax = fmaxf(gmax, gray[k]);
+  }
+  const float range = gmax - gmin;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < npix; k++)
+  {
+    const float g = normalize ? (range > 0.0f ? (gray[k] - gmin) / range : 0.0f) : gray[k];
+    gray[k] = c2g_decode(enc, g);
+  }
+}

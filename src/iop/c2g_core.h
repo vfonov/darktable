@@ -996,3 +996,808 @@ C2G_INLINE void c2g_stress(const float *rgb, float *gray, const c2g_roi_t roi, c
   free(lut_cos);
   free(encbuf);
 }
+
+/* ------------------------------------------------------------------------ */
+/* Gradient domain: Farup, Pedersen & Alsam, "Colour-to-Greyscale Image     */
+/* Conversion by Linear Anisotropic Diffusion of Perceptual Colour Metrics",*/
+/* CVCS 2018, cross-checked with Farup's colourlab (image.c2g_diffusion).    */
+/*                                                                          */
+/*  u  = colour image in CIELAB or DIN99 (Euclidean Delta E99), divided by   */
+/*       100 so black-to-white is 1 (colourlab's `scale`)                    */
+/*  S  = Di Zenzo structure tensor of u (Eq. 1) from forward differences of  */
+/*       u smoothed with a Gaussian of sigma (full-res px; 0 = unsmoothed)   */
+/*  G  = e+ sqrt(l+) (Eq. 2) or e+ sqrt(l+ - l-) (Eq. 3), e+ . grad L* >= 0  */
+/*  V  = grad L + strength (G - grad L_m): L = L* / 100, L_m = lightness of  */
+/*       the metric at the same smoothing. For strength 1, CIELAB, sigma 0   */
+/*       this is exactly G; neutral input gives V = grad L exactly.          */
+/*  D  = E diag(d(l+), d(l-)) E^T (Eq. 6), d = 1/(1 + kappa l) as coded in   */
+/*       colourlab (kappa = 1e4 = 1/0.01^2) or 1/(1 + kappa l^2) as printed  */
+/*       in Eq. 7. l is per full-resolution pixel in units where white = 1   */
+/*       (colourlab's default use is unit-range data with scale = 1). D = I  */
+/*       gives the isotropic variant (Eq. 4/5).                              */
+/*  dc/dt = div(D(grad c - V)) (Eq. 8) from c = L, i.e. dc/dt = b - A c with */
+/*       A = G^T D G (forward-difference G, zero on the last column/row; its */
+/*       exact transpose is minus the backward divergence) and b = G^T D V.  */
+/*                                                                          */
+/* Solvers:                                                                 */
+/*  implicit (default): `steps` backward-Euler steps (I + tau A) c' = c +    */
+/*       tau b over the time T = radius^2 / 2 (radius in full-res px, the    */
+/*       std of the isotropic heat kernel), tau = T s^2 / steps at buffer    */
+/*       scale s; c is clipped to [0,1] after every step as the paper        */
+/*       projects. Same steps at every zoom -> same result. Each step is a   */
+/*       well-conditioned SPD solve (PCG + aggregation multigrid).           */
+/*  steady: G^T D G c = G^T D V solved by the same PCG (radius = infinity),  */
+/*       free constant fixed by mean(c) = mean(L), then clipped. Badly      */
+/*       conditioned when D has strong edges; kept as a reference.           */
+/*  explicit: the paper's Euler scheme, `steps` steps of dt, clipped every   */
+/*       step; depends on the image size. Reference only.                    */
+/* ------------------------------------------------------------------------ */
+
+enum { C2G_METRIC_LAB = 0, C2G_METRIC_DIN99 = 1 };
+enum { C2G_SOLVER_IMPLICIT = 0, C2G_SOLVER_STEADY = 1, C2G_SOLVER_EXPLICIT = 2 };
+
+typedef struct c2g_gradient_params_t
+{
+  float strength;  /* 0..2 (1) */
+  float sigma;     /* full-res px (2) */
+  float radius;    /* diffusion radius, full-res px (100) */
+  int steps;       /* implicit (or explicit) time steps (4) */
+  int metric;      /* C2G_METRIC_* (DIN99) */
+  int magnitude;   /* 0: sqrt(l+) Eq. 2, 1: sqrt(l+ - l-) Eq. 3 */
+  int diffusion;   /* 0 anisotropic Eq. 8, 1 isotropic Eq. 5 */
+  float kappa;     /* (1e4) */
+  int dform;       /* 0: 1/(1 + kappa l) colourlab, 1: 1/(1 + kappa l^2) paper */
+  int solver;      /* C2G_SOLVER_* */
+  int max_iter;    /* PCG iterations per solve (200) */
+  float tol;       /* PCG relative residual (1e-5) */
+  float dt;        /* explicit step (0.25) */
+  int stride;
+  c2g_colorspace_t cs;
+  /* outputs */
+  int iterations;  /* total PCG iterations */
+  double residual; /* worst final relative residual over the solves */
+} c2g_gradient_params_t;
+
+C2G_INLINE void c2g_gradient_params_init(c2g_gradient_params_t *p, const float rgb_to_xyz[3][3])
+{
+  memset(p, 0, sizeof(*p));
+  p->strength = 1.0f;
+  p->sigma = 2.0f;
+  p->radius = 100.0f;
+  p->steps = 4;
+  p->metric = C2G_METRIC_DIN99;
+  p->magnitude = 0;
+  p->diffusion = 0;
+  p->kappa = 1e4f;
+  p->dform = 0;
+  p->solver = C2G_SOLVER_IMPLICIT;
+  p->max_iter = 200;
+  p->tol = 1e-5f;
+  p->dt = 0.25f;
+  p->stride = 3;
+  c2g_colorspace_init(&p->cs, rgb_to_xyz);
+}
+
+C2G_INLINE float c2g_dfun(const float lambda, const float kappa, const int form)
+{
+  const float l = lambda > 0.0f ? lambda : 0.0f;
+  return 1.0f / (1.0f + kappa * (form ? l * l : l));
+}
+
+/* separable Gaussian, clamp-to-edge; sigma <= 0.1 copies */
+C2G_INLINE void c2g__gauss_blur(const float *in, float *out, const int w, const int h, const float sigma)
+{
+  if(sigma <= 0.1f)
+  {
+    if(out != in) memcpy(out, in, sizeof(float) * w * h);
+    return;
+  }
+  const int r = (int)ceilf(3.0f * sigma);
+  float *k = (float *)malloc(sizeof(float) * (2 * r + 1));
+  double ks = 0.0;
+  for(int i = -r; i <= r; i++) ks += k[i + r] = expf(-0.5f * i * i / (sigma * sigma));
+  for(int i = 0; i <= 2 * r; i++) k[i] = (float)(k[i] / ks);
+  float *tmp = (float *)malloc(sizeof(float) * w * h);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+    {
+      float s = 0.0f;
+      for(int i = -r; i <= r; i++)
+      {
+        const int xx = x + i < 0 ? 0 : x + i >= w ? w - 1 : x + i;
+        s += k[i + r] * in[(size_t)y * w + xx];
+      }
+      tmp[(size_t)y * w + x] = s;
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+    {
+      float s = 0.0f;
+      for(int i = -r; i <= r; i++)
+      {
+        const int yy = y + i < 0 ? 0 : y + i >= h ? h - 1 : y + i;
+        s += k[i + r] * tmp[(size_t)yy * w + x];
+      }
+      out[(size_t)y * w + x] = s;
+    }
+  free(tmp);
+  free(k);
+}
+
+/* forward differences, zero on the last column (x) / row (y) */
+C2G_INLINE void c2g__grad_fwd(const float *g, const int w, const int h, float *gx, float *gy)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+    {
+      const size_t k = (size_t)j * w + i;
+      gx[k] = i + 1 < w ? g[k + 1] - g[k] : 0.0f;
+      gy[k] = j + 1 < h ? g[k + w] - g[k] : 0.0f;
+    }
+}
+
+/* exact transpose of c2g__grad_fwd (= minus the backward divergence) */
+C2G_INLINE void c2g__grad_adj(const float *qx, const float *qy, const int w, const int h, float *out)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+    {
+      const size_t k = (size_t)j * w + i;
+      float s = 0.0f;
+      if(i + 1 < w) s -= qx[k];
+      if(i > 0) s += qx[k - 1];
+      if(j + 1 < h) s -= qy[k];
+      if(j > 0) s += qy[k - w];
+      out[k] = s;
+    }
+}
+
+/* operator alpha I + tau G^T D G on a w x h grid */
+typedef struct c2g__op_t
+{
+  const float *d11, *d12, *d22;
+  int w, h;
+  float alpha, tau;
+} c2g__op_t;
+
+/* flux q = D grad x at cell (i,j), masked like G's rows */
+C2G_INLINE void c2g__flux(const c2g__op_t *op, const float *x, const int i, const int j, float *qx, float *qy)
+{
+  const int w = op->w;
+  const size_t k = (size_t)j * w + i;
+  const int mx = i + 1 < w, my = j + 1 < op->h;
+  const float gx = mx ? x[k + 1] - x[k] : 0.0f, gy = my ? x[k + w] - x[k] : 0.0f;
+  *qx = mx ? op->d11[k] * gx + op->d12[k] * gy : 0.0f;
+  *qy = my ? op->d12[k] * gx + op->d22[k] * gy : 0.0f;
+}
+
+/* (G^T D G x)_p */
+C2G_INLINE float c2g__opA_point(const c2g__op_t *op, const float *x, const int i, const int j)
+{
+  float qx, qy, s;
+  c2g__flux(op, x, i, j, &qx, &qy);
+  s = -qx - qy;
+  if(i > 0)
+  {
+    c2g__flux(op, x, i - 1, j, &qx, &qy);
+    s += qx;
+  }
+  if(j > 0)
+  {
+    c2g__flux(op, x, i, j - 1, &qx, &qy);
+    s += qy;
+  }
+  return s;
+}
+
+C2G_INLINE float c2g__op_point(const c2g__op_t *op, const float *x, const int i, const int j)
+{
+  const float ax = c2g__opA_point(op, x, i, j);
+  return op->alpha * x[(size_t)j * op->w + i] + op->tau * ax;
+}
+
+C2G_INLINE void c2g__op_apply(const c2g__op_t *op, const float *x, float *y)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < op->h; j++)
+    for(int i = 0; i < op->w; i++) y[(size_t)j * op->w + i] = c2g__op_point(op, x, i, j);
+}
+
+/* y = G^T D G x (tests, explicit solver) */
+C2G_INLINE void c2g__op0_apply(const float *d11, const float *d12, const float *d22, const int w, const int h,
+                               const float *x, float *y)
+{
+  const c2g__op_t op = { d11, d12, d22, w, h, 0.0f, 1.0f };
+  c2g__op_apply(&op, x, y);
+}
+
+/* diagonal of G^T D G */
+C2G_INLINE float c2g__opA_diag(const c2g__op_t *op, const int i, const int j)
+{
+  const int w = op->w;
+  const size_t k = (size_t)j * w + i;
+  const int mx = i + 1 < w, my = j + 1 < op->h;
+  float s = (mx ? op->d11[k] : 0.0f) + (mx && my ? 2.0f * op->d12[k] : 0.0f) + (my ? op->d22[k] : 0.0f);
+  if(i > 0) s += op->d11[k - 1];
+  if(j > 0) s += op->d22[k - w];
+  return s;
+}
+
+/* deterministic dot product: per-row partial sums, then a serial sum */
+C2G_INLINE double c2g__dot(const float *a, const float *b, const int w, const int h, double *rows)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < h; j++)
+  {
+    double s = 0.0;
+    for(int i = 0; i < w; i++) s += (double)a[(size_t)j * w + i] * b[(size_t)j * w + i];
+    rows[j] = s;
+  }
+  double s = 0.0;
+  for(int j = 0; j < h; j++) s += rows[j];
+  return s;
+}
+
+/* ---- aggregation multigrid for alpha I + tau G^T D G ------------------ */
+
+#define C2G_MG_MAX_LEVELS 24
+
+typedef struct c2g__mg_level_t
+{
+  int w, h;
+  float *st;      /* 9 coefficients per node (levels >= 1), k = (dy+1)*3 + (dx+1) */
+  float *x, *b, *r;
+} c2g__mg_level_t;
+
+typedef struct c2g__mg_t
+{
+  int nlev;
+  c2g__mg_level_t lev[C2G_MG_MAX_LEVELS];
+  c2g__op_t op;
+  float *diag0;
+} c2g__mg_t;
+
+/* add tau * (element matrix of fine cell (i,j)) for nodes in coarse row J */
+C2G_INLINE void c2g__assemble_cell(const c2g__op_t *op, const int i, const int j, const int J, float *st,
+                                   const int cw)
+{
+  const int w = op->w, h = op->h;
+  const size_t k = (size_t)j * w + i;
+  const int mx = i + 1 < w, my = j + 1 < h;
+  if(!mx && !my) return;
+  const float t = op->tau;
+  const float a = mx ? t * op->d11[k] : 0.0f, b = (mx && my) ? t * op->d12[k] : 0.0f,
+              c = my ? t * op->d22[k] : 0.0f;
+  /* nodes 0 = (i,j), 1 = (i+1,j), 2 = (i,j+1) */
+  const int ni[3] = { i, i + 1, i }, nj[3] = { j, j, j + 1 };
+  const int valid[3] = { 1, mx, my };
+  const float K[3][3] = { { a + 2.0f * b + c, -a - b, -c - b }, { -a - b, a, b }, { -c - b, b, c } };
+  for(int p = 0; p < 3; p++)
+  {
+    if(!valid[p] || nj[p] / 2 != J) continue;
+    const int I = ni[p] / 2;
+    for(int q = 0; q < 3; q++)
+    {
+      if(!valid[q] || K[p][q] == 0.0f) continue;
+      const int dx = ni[q] / 2 - I, dy = nj[q] / 2 - J;
+      st[9 * ((size_t)J * cw + I) + (dy + 1) * 3 + (dx + 1)] += K[p][q];
+    }
+  }
+}
+
+C2G_INLINE void c2g__mg_build(c2g__mg_t *mg, const c2g__op_t *op)
+{
+  const int w = op->w, h = op->h;
+  memset(mg, 0, sizeof(*mg));
+  mg->op = *op;
+  int nl = 1, lw = w, lh = h;
+  while(nl < C2G_MG_MAX_LEVELS && lw > 8 && lh > 8)
+  {
+    lw = (lw + 1) / 2;
+    lh = (lh + 1) / 2;
+    nl++;
+  }
+  mg->nlev = nl;
+  lw = w;
+  lh = h;
+  for(int l = 0; l < nl; l++)
+  {
+    c2g__mg_level_t *L = &mg->lev[l];
+    L->w = lw;
+    L->h = lh;
+    const size_t n = (size_t)lw * lh;
+    L->x = (float *)calloc(n, sizeof(float));
+    L->b = (float *)calloc(n, sizeof(float));
+    L->r = (float *)calloc(n, sizeof(float));
+    if(l > 0) L->st = (float *)calloc(9 * n, sizeof(float));
+    lw = (lw + 1) / 2;
+    lh = (lh + 1) / 2;
+  }
+  mg->diag0 = (float *)malloc(sizeof(float) * (size_t)w * h);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+    {
+      const float d = op->alpha + op->tau * c2g__opA_diag(op, i, j);
+      mg->diag0[(size_t)j * w + i] = d > 0.0f ? d : 1.0f;
+    }
+  if(nl < 2) return;
+  /* level 1: Galerkin of the fine operator with 2x2 piecewise-constant
+   * aggregation; coarse row J receives elements of fine rows 2J-1 .. 2J+1 */
+  {
+    const int cw = mg->lev[1].w, ch = mg->lev[1].h;
+    float *st = mg->lev[1].st;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int J = 0; J < ch; J++)
+    {
+      for(int jj = 2 * J - 1; jj <= 2 * J + 1; jj++)
+      {
+        if(jj < 0 || jj >= h) continue;
+        for(int i = 0; i < w; i++) c2g__assemble_cell(op, i, jj, J, st, cw);
+      }
+      /* alpha * (number of fine nodes in the aggregate) on the diagonal */
+      for(int I = 0; I < cw; I++)
+      {
+        const int nx = (2 * I + 1 < w) ? 2 : 1, ny = (2 * J + 1 < h) ? 2 : 1;
+        st[9 * ((size_t)J * cw + I) + 4] += op->alpha * nx * ny;
+      }
+    }
+  }
+  /* deeper levels: Galerkin from the stencils */
+  for(int l = 2; l < nl; l++)
+  {
+    const c2g__mg_level_t *F = &mg->lev[l - 1];
+    c2g__mg_level_t *C = &mg->lev[l];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int J = 0; J < C->h; J++)
+      for(int I = 0; I < C->w; I++)
+      {
+        float *cs = C->st + 9 * ((size_t)J * C->w + I);
+        for(int cj = 2 * J; cj <= 2 * J + 1 && cj < F->h; cj++)
+          for(int ci = 2 * I; ci <= 2 * I + 1 && ci < F->w; ci++)
+          {
+            const float *fs = F->st + 9 * ((size_t)cj * F->w + ci);
+            for(int dy = -1; dy <= 1; dy++)
+              for(int dx = -1; dx <= 1; dx++)
+              {
+                const float v = fs[(dy + 1) * 3 + (dx + 1)];
+                if(v == 0.0f) continue;
+                const int ni = ci + dx, nj = cj + dy;
+                if(ni < 0 || nj < 0 || ni >= F->w || nj >= F->h) continue;
+                cs[(nj / 2 - J + 1) * 3 + (ni / 2 - I + 1)] += v;
+              }
+          }
+      }
+  }
+}
+
+C2G_INLINE void c2g__mg_free(c2g__mg_t *mg)
+{
+  for(int l = 0; l < mg->nlev; l++)
+  {
+    free(mg->lev[l].x);
+    free(mg->lev[l].b);
+    free(mg->lev[l].r);
+    free(mg->lev[l].st);
+  }
+  free(mg->diag0);
+  memset(mg, 0, sizeof(*mg));
+}
+
+C2G_INLINE float c2g__stencil_offdiag(const c2g__mg_level_t *L, const float *x, const int i, const int j)
+{
+  const float *st = L->st + 9 * ((size_t)j * L->w + i);
+  float s = 0.0f;
+  for(int dy = -1; dy <= 1; dy++)
+    for(int dx = -1; dx <= 1; dx++)
+    {
+      if(!dx && !dy) continue;
+      const float v = st[(dy + 1) * 3 + (dx + 1)];
+      if(v != 0.0f) s += v * x[(size_t)(j + dy) * L->w + (i + dx)];
+    }
+  return s;
+}
+
+/* one 4-colour Gauss-Seidel sweep; colour order 0..3 or reversed */
+C2G_INLINE void c2g__mg_smooth(const c2g__mg_t *mg, const int l, float *x, const float *b, const int reverse)
+{
+  const c2g__mg_level_t *L = &mg->lev[l];
+  const int w = L->w, h = L->h;
+  for(int cc = 0; cc < 4; cc++)
+  {
+    const int col = reverse ? 3 - cc : cc;
+    const int pi = col & 1, pj = col >> 1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int j = pj; j < h; j += 2)
+      for(int i = pi; i < w; i += 2)
+      {
+        const size_t k = (size_t)j * w + i;
+        if(l == 0)
+          x[k] += (b[k] - c2g__op_point(&mg->op, x, i, j)) / mg->diag0[k];
+        else
+        {
+          const float d = L->st[9 * k + 4];
+          if(d > 0.0f) x[k] = (b[k] - c2g__stencil_offdiag(L, x, i, j)) / d;
+        }
+      }
+  }
+}
+
+C2G_INLINE void c2g__mg_residual(const c2g__mg_t *mg, const int l, const float *x, const float *b, float *r)
+{
+  const c2g__mg_level_t *L = &mg->lev[l];
+  const int w = L->w, h = L->h;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+    {
+      const size_t k = (size_t)j * w + i;
+      const float ax = l == 0 ? c2g__op_point(&mg->op, x, i, j)
+                              : L->st[9 * k + 4] * x[k] + c2g__stencil_offdiag(L, x, i, j);
+      r[k] = b[k] - ax;
+    }
+}
+
+/* V-cycle: x_l = M_l b_l, starting from x_l = 0; symmetric (forward colour
+ * order before, reverse after the coarse correction) */
+C2G_INLINE void c2g__mg_vcycle(c2g__mg_t *mg, const int l)
+{
+  c2g__mg_level_t *L = &mg->lev[l];
+  const size_t n = (size_t)L->w * L->h;
+  memset(L->x, 0, sizeof(float) * n);
+  if(l == mg->nlev - 1)
+  {
+    for(int s = 0; s < 20; s++)
+    {
+      c2g__mg_smooth(mg, l, L->x, L->b, 0);
+      c2g__mg_smooth(mg, l, L->x, L->b, 1);
+    }
+    return;
+  }
+  for(int s = 0; s < 2; s++) c2g__mg_smooth(mg, l, L->x, L->b, 0);
+  c2g__mg_residual(mg, l, L->x, L->b, L->r);
+  c2g__mg_level_t *C = &mg->lev[l + 1];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int J = 0; J < C->h; J++)
+    for(int I = 0; I < C->w; I++)
+    {
+      float s = 0.0f;
+      for(int j = 2 * J; j <= 2 * J + 1 && j < L->h; j++)
+        for(int i = 2 * I; i <= 2 * I + 1 && i < L->w; i++) s += L->r[(size_t)j * L->w + i];
+      C->b[(size_t)J * C->w + I] = s;
+    }
+  c2g__mg_vcycle(mg, l + 1);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < L->h; j++)
+    for(int i = 0; i < L->w; i++) L->x[(size_t)j * L->w + i] += C->x[(size_t)(j / 2) * C->w + i / 2];
+  for(int s = 0; s < 2; s++) c2g__mg_smooth(mg, l, L->x, L->b, 1);
+}
+
+/* PCG on (alpha I + tau G^T D G) x = b with a prebuilt multigrid; x holds
+ * the initial guess and the result */
+C2G_INLINE void c2g__pcg_run(c2g__mg_t *mg, const float *b, float *x, const int max_iter, const double tol,
+                             int *iters, double *res)
+{
+  const c2g__op_t *op = &mg->op;
+  const int w = op->w, h = op->h;
+  const size_t n = (size_t)w * h;
+  float *r = (float *)malloc(sizeof(float) * n), *p = (float *)malloc(sizeof(float) * n);
+  float *q = (float *)malloc(sizeof(float) * n);
+  double *rows = (double *)malloc(sizeof(double) * h);
+  c2g__op_apply(op, x, q);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < n; k++) r[k] = b[k] - q[k];
+  double bn = sqrt(c2g__dot(b, b, w, h, rows));
+  if(bn <= 0.0) bn = 1.0;
+  double rn = sqrt(c2g__dot(r, r, w, h, rows)) / bn;
+  int it = 0;
+  if(rn > tol)
+  {
+    memcpy(mg->lev[0].b, r, sizeof(float) * n);
+    c2g__mg_vcycle(mg, 0);
+    memcpy(p, mg->lev[0].x, sizeof(float) * n);
+    double rz = c2g__dot(r, mg->lev[0].x, w, h, rows);
+    while(it < max_iter)
+    {
+      it++;
+      c2g__op_apply(op, p, q);
+      const double pq = c2g__dot(p, q, w, h, rows);
+      if(pq <= 0.0) break;
+      const float alpha = (float)(rz / pq);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for(size_t k = 0; k < n; k++)
+      {
+        x[k] += alpha * p[k];
+        r[k] -= alpha * q[k];
+      }
+      rn = sqrt(c2g__dot(r, r, w, h, rows)) / bn;
+      if(rn <= tol) break;
+      memcpy(mg->lev[0].b, r, sizeof(float) * n);
+      c2g__mg_vcycle(mg, 0);
+      const float *z = mg->lev[0].x;
+      const double rz_new = c2g__dot(r, z, w, h, rows);
+      const float beta = (float)(rz_new / rz);
+      rz = rz_new;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for(size_t k = 0; k < n; k++) p[k] = z[k] + beta * p[k];
+    }
+  }
+  *iters = it;
+  *res = rn;
+  free(rows); free(q); free(p); free(r);
+}
+
+/* PCG on G^T D G x = b (steady state) */
+C2G_INLINE void c2g__pcg_solve(const float *d11, const float *d12, const float *d22, const int w, const int h,
+                               const float *b, float *x, const int max_iter, const double tol, int *iters,
+                               double *res)
+{
+  const c2g__op_t op = { d11, d12, d22, w, h, 0.0f, 1.0f };
+  c2g__mg_t mg;
+  c2g__mg_build(&mg, &op);
+  c2g__pcg_run(&mg, b, x, max_iter, tol, iters, res);
+  c2g__mg_free(&mg);
+}
+
+/* ---- fields: c0, V, D (and optional eigen data for tests) ------------- */
+
+typedef struct c2g_gradient_fields_t
+{
+  int w, h;
+  float *c0;             /* L* / 100 */
+  float *vx, *vy;        /* target gradient, per buffer pixel */
+  float *d11, *d12, *d22;
+  float *lam1, *lam2;    /* debug: eigenvalues (white = 1 units, per buffer px) */
+  float *e1x, *e1y;      /* debug: principal eigenvector, sign-aligned */
+} c2g_gradient_fields_t;
+
+C2G_INLINE void c2g_gradient_fields_free(c2g_gradient_fields_t *f)
+{
+  free(f->c0); free(f->vx); free(f->vy); free(f->d11); free(f->d12); free(f->d22);
+  free(f->lam1); free(f->lam2); free(f->e1x); free(f->e1y);
+  memset(f, 0, sizeof(*f));
+}
+
+C2G_INLINE int c2g_gradient_fields(const float *rgb, const c2g_roi_t roi, const c2g_gradient_params_t *p,
+                                   c2g_gradient_fields_t *f, const int debug)
+{
+  const int w = roi.width, h = roi.height, stride = p->stride > 0 ? p->stride : 3;
+  const size_t n = (size_t)w * h;
+  const float scale = roi.scale > 0.0f ? roi.scale : 1.0f;
+  memset(f, 0, sizeof(*f));
+  f->w = w;
+  f->h = h;
+  f->c0 = (float *)malloc(sizeof(float) * n);
+  f->vx = (float *)malloc(sizeof(float) * n);
+  f->vy = (float *)malloc(sizeof(float) * n);
+  f->d11 = (float *)malloc(sizeof(float) * n);
+  f->d12 = (float *)malloc(sizeof(float) * n);
+  f->d22 = (float *)malloc(sizeof(float) * n);
+  if(debug)
+  {
+    f->lam1 = (float *)malloc(sizeof(float) * n);
+    f->lam2 = (float *)malloc(sizeof(float) * n);
+    f->e1x = (float *)malloc(sizeof(float) * n);
+    f->e1y = (float *)malloc(sizeof(float) * n);
+  }
+  /* m: metric channels and L*, all divided by 100, smoothed below */
+  float *m = (float *)malloc(sizeof(float) * 4 * n);
+  if(!f->c0 || !f->vx || !f->vy || !f->d11 || !f->d12 || !f->d22 || !m)
+  {
+    free(m);
+    c2g_gradient_fields_free(f);
+    return 1;
+  }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < n; k++)
+  {
+    float lab[3], u[3];
+    c2g_rgb_to_lab(&p->cs, rgb + k * stride, lab);
+    if(p->metric == C2G_METRIC_DIN99) c2g_lab_to_din99(lab, u);
+    else memcpy(u, lab, sizeof(u));
+    for(int c = 0; c < 3; c++) m[c * n + k] = u[c] / 100.0f;
+    m[3 * n + k] = lab[0] / 100.0f;
+    f->c0[k] = lab[0] / 100.0f;
+  }
+  const float sigma_px = p->sigma * scale;
+  for(int c = 0; c < 4; c++) c2g__gauss_blur(m + c * n, m + c * n, w, h, sigma_px);
+
+  const float s2 = scale * scale, kappa = p->kappa, strength = p->strength;
+  const int eq3 = p->magnitude, iso = p->diffusion, dform = p->dform;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+    {
+      const size_t k = (size_t)j * w + i;
+      const int mx = i + 1 < w, my = j + 1 < h;
+      float s11 = 0.0f, s12 = 0.0f, s22 = 0.0f, dlm[2] = { 0.0f, 0.0f };
+      for(int c = 0; c < 3; c++)
+      {
+        const float *u = m + c * n;
+        const float dx = mx ? u[k + 1] - u[k] : 0.0f, dy = my ? u[k + w] - u[k] : 0.0f;
+        s11 += dx * dx;
+        s12 += dx * dy;
+        s22 += dy * dy;
+        if(c == 0)
+        {
+          dlm[0] = dx;
+          dlm[1] = dy;
+        }
+      }
+      const float *ls = m + 3 * n;
+      const float glx = mx ? ls[k + 1] - ls[k] : 0.0f, gly = my ? ls[k + w] - ls[k] : 0.0f;
+      const float disc = sqrtf((s11 - s22) * (s11 - s22) + 4.0f * s12 * s12);
+      const float l1 = fmaxf(0.5f * (s11 + s22 + disc), 0.0f);
+      const float l2 = fmaxf(0.5f * (s11 + s22 - disc), 0.0f);
+      const float th = 0.5f * atan2f(2.0f * s12, s11 - s22);
+      float e1x = cosf(th), e1y = sinf(th);
+      if(e1x * glx + e1y * gly < 0.0f)
+      {
+        e1x = -e1x;
+        e1y = -e1y;
+      }
+      const float mag = sqrtf(eq3 ? fmaxf(l1 - l2, 0.0f) : l1);
+      const float lx = mx ? f->c0[k + 1] - f->c0[k] : 0.0f, ly = my ? f->c0[k + w] - f->c0[k] : 0.0f;
+      f->vx[k] = lx + strength * (e1x * mag - dlm[0]);
+      f->vy[k] = ly + strength * (e1y * mag - dlm[1]);
+      if(iso)
+      {
+        f->d11[k] = 1.0f;
+        f->d12[k] = 0.0f;
+        f->d22[k] = 1.0f;
+      }
+      else
+      {
+        /* eigenvalues per full-resolution pixel so the edge stop ignores zoom */
+        const float da = c2g_dfun(l1 * s2, kappa, dform), db = c2g_dfun(l2 * s2, kappa, dform);
+        /* e2 = (-e1y, e1x) */
+        f->d11[k] = da * e1x * e1x + db * e1y * e1y;
+        f->d12[k] = (da - db) * e1x * e1y;
+        f->d22[k] = da * e1y * e1y + db * e1x * e1x;
+      }
+      if(debug)
+      {
+        f->lam1[k] = l1;
+        f->lam2[k] = l2;
+        f->e1x[k] = e1x;
+        f->e1y[k] = e1y;
+      }
+    }
+  free(m);
+  return 0;
+}
+
+C2G_INLINE void c2g__clip01(float *c, const size_t n)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < n; k++) c[k] = c[k] < 0.0f ? 0.0f : c[k] > 1.0f ? 1.0f : c[k];
+}
+
+/* gray (linear) from a strided RGB buffer covering the whole image */
+C2G_INLINE int c2g_gradient(const float *rgb, float *gray, const c2g_roi_t roi, c2g_gradient_params_t *p)
+{
+  const int w = roi.width, h = roi.height;
+  const size_t n = (size_t)w * h;
+  const float scale = roi.scale > 0.0f ? roi.scale : 1.0f;
+  c2g_gradient_fields_t f;
+  if(c2g_gradient_fields(rgb, roi, p, &f, 0)) return 1;
+  float *b = (float *)malloc(sizeof(float) * n), *t1 = (float *)malloc(sizeof(float) * n);
+  float *t2 = (float *)malloc(sizeof(float) * n), *c = gray;
+  double *rows = (double *)malloc(sizeof(double) * h);
+  /* b = G^T D V */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < n; k++)
+  {
+    t1[k] = f.d11[k] * f.vx[k] + f.d12[k] * f.vy[k];
+    t2[k] = f.d12[k] * f.vx[k] + f.d22[k] * f.vy[k];
+  }
+  c2g__grad_adj(t1, t2, w, h, b);
+  memcpy(c, f.c0, sizeof(float) * n);
+  p->iterations = 0;
+  p->residual = 0.0;
+
+  if(p->solver == C2G_SOLVER_EXPLICIT)
+  {
+    const c2g__op_t op = { f.d11, f.d12, f.d22, w, h, 0.0f, 1.0f };
+    for(int it = 0; it < p->steps; it++)
+    {
+      c2g__op_apply(&op, c, t1);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for(size_t k = 0; k < n; k++)
+      {
+        const float v = c[k] - p->dt * (t1[k] - b[k]);
+        c[k] = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+      }
+    }
+  }
+  else if(p->solver == C2G_SOLVER_STEADY)
+  {
+    c2g__pcg_solve(f.d11, f.d12, f.d22, w, h, b, c, p->max_iter, p->tol, &p->iterations, &p->residual);
+    /* free constant: mean(c) = mean(L) */
+    for(size_t k = 0; k < n; k++) t1[k] = 1.0f;
+    const double diff = c2g__dot(c, t1, w, h, rows) - c2g__dot(f.c0, t1, w, h, rows);
+    const float shift = (float)(diff / (double)n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(size_t k = 0; k < n; k++) c[k] -= shift;
+    c2g__clip01(c, n);
+  }
+  else
+  {
+    /* implicit: total time T = radius^2 / 2 in full-res px^2, at buffer scale */
+    const int steps = p->steps > 0 ? p->steps : 1;
+    const double rb = (double)p->radius * scale;
+    const float tau = (float)(0.5 * rb * rb / steps);
+    const c2g__op_t op = { f.d11, f.d12, f.d22, w, h, 1.0f, tau };
+    c2g__mg_t mg;
+    c2g__mg_build(&mg, &op);
+    for(int s = 0; s < steps; s++)
+    {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for(size_t k = 0; k < n; k++) t1[k] = c[k] + tau * b[k];
+      int it = 0;
+      double res = 0.0;
+      c2g__pcg_run(&mg, t1, c, p->max_iter, p->tol, &it, &res);
+      p->iterations += it;
+      if(res > p->residual) p->residual = res;
+      c2g__clip01(c, n);
+    }
+    c2g__mg_free(&mg);
+  }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < n; k++) gray[k] = c2g_y_from_lstar(100.0f * c[k]);
+  free(rows); free(t2); free(t1); free(b);
+  c2g_gradient_fields_free(&f);
+  return 0;
+}

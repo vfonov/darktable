@@ -412,14 +412,14 @@ static void test_poly_isoluminant_and_deterministic(void)
 /* ---------------------------------------------------------------- STRESS */
 
 /* textured colour test image: smooth colour field plus hashed noise blocks */
-static float *make_texture(int w, int h, int stride)
+static float *make_texture_bs(int w, int h, int stride, int bs)
 {
   float *img = malloc(sizeof(float) * stride * w * h);
   for(int y = 0; y < h; y++)
     for(int x = 0; x < w; x++)
     {
       float *p = img + stride * ((size_t)y * w + x);
-      const uint64_t hb = c2g_hash4(7, (uint64_t)(x / 8), (uint64_t)(y / 8), 0);
+      const uint64_t hb = c2g_hash4(7, (uint64_t)(x / bs), (uint64_t)(y / bs), 0);
       const float n = c2g_hash_to_unit(hb);
       p[0] = 0.15f + 0.6f * x / w * n;
       p[1] = 0.2f + 0.5f * (1.0f - n) * y / h;
@@ -427,6 +427,11 @@ static float *make_texture(int w, int h, int stride)
       for(int c = 3; c < stride; c++) p[c] = 1.0f;
     }
   return img;
+}
+
+static float *make_texture(int w, int h, int stride)
+{
+  return make_texture_bs(w, h, stride, 8);
 }
 
 static c2g_stress_params_t stress_defaults(float radius, int stride)
@@ -641,6 +646,331 @@ static void test_stress_enhance_and_deterministic(void)
   free(a); free(b); free(img);
 }
 
+/* -------------------------------------------------------------- gradient */
+
+static c2g_gradient_params_t grad_defaults(int stride)
+{
+  c2g_gradient_params_t p;
+  c2g_gradient_params_init(&p, c2g_srgb_to_xyz_d65);
+  p.stride = stride;
+  return p;
+}
+
+static void test_gradient_defaults(void)
+{
+  c2g_gradient_params_t p = grad_defaults(3);
+  CHECK_NEAR(p.strength, 1.0, 0.0);
+  CHECK_NEAR(p.sigma, 2.0, 0.0);
+  CHECK_NEAR(p.radius, 100.0, 0.0);
+  CHECK(p.steps == 4);
+  CHECK(p.metric == C2G_METRIC_DIN99);
+  CHECK(p.magnitude == 0 && p.diffusion == 0 && p.dform == 0);
+  CHECK(p.solver == C2G_SOLVER_IMPLICIT);
+  CHECK_NEAR(p.kappa, 1e4, 0.0);
+}
+
+static void test_gauss_blur(void)
+{
+  const int w = 41, h = 31;
+  float *in = calloc(w * h, sizeof(float)), *out = malloc(sizeof(float) * w * h);
+  for(int k = 0; k < w * h; k++) in[k] = 0.37f;
+  c2g__gauss_blur(in, out, w, h, 2.5f);
+  float err = 0.0f;
+  for(int k = 0; k < w * h; k++) err = fmaxf(err, fabsf(out[k] - 0.37f));
+  CHECK(err < 1e-6f);
+  /* impulse: mass 1, variance sigma^2 per axis */
+  memset(in, 0, sizeof(float) * w * h);
+  in[15 * w + 20] = 1.0f;
+  c2g__gauss_blur(in, out, w, h, 2.0f);
+  double m = 0.0, vx = 0.0;
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+    {
+      m += out[y * w + x];
+      vx += out[y * w + x] * (x - 20) * (x - 20);
+    }
+  CHECK_NEAR(m, 1.0, 1e-5);
+  CHECK_NEAR(vx, 4.0, 0.05);
+  /* sigma ~ 0: copy */
+  c2g__gauss_blur(in, out, w, h, 0.0f);
+  CHECK(memcmp(in, out, sizeof(float) * w * h) == 0);
+  free(in);
+  free(out);
+}
+
+static void test_grad_adjoint(void)
+{
+  const int w = 23, h = 17, n = w * h;
+  float *g = malloc(sizeof(float) * n), *qx = malloc(sizeof(float) * n), *qy = malloc(sizeof(float) * n);
+  float *gx = malloc(sizeof(float) * n), *gy = malloc(sizeof(float) * n), *gt = malloc(sizeof(float) * n);
+  for(int k = 0; k < n; k++)
+  {
+    g[k] = c2g_hash_to_unit(c2g_hash4(1, k, 0, 0));
+    qx[k] = c2g_hash_to_unit(c2g_hash4(2, k, 0, 0)) - 0.5f;
+    qy[k] = c2g_hash_to_unit(c2g_hash4(3, k, 0, 0)) - 0.5f;
+  }
+  c2g__grad_fwd(g, w, h, gx, gy);
+  c2g__grad_adj(qx, qy, w, h, gt);
+  double lhs = 0.0, rhs = 0.0;
+  for(int k = 0; k < n; k++)
+  {
+    lhs += (double)gx[k] * qx[k] + (double)gy[k] * qy[k];
+    rhs += (double)g[k] * gt[k];
+  }
+  CHECK_NEAR(lhs, rhs, 1e-5);
+  /* forward differences, zero on the last column / row */
+  CHECK_NEAR(gx[3 * w + 5], g[3 * w + 6] - g[3 * w + 5], 1e-7);
+  CHECK_NEAR(gy[3 * w + 5], g[4 * w + 5] - g[3 * w + 5], 1e-7);
+  CHECK(gx[3 * w + w - 1] == 0.0f && gy[(h - 1) * w + 4] == 0.0f);
+  free(g); free(qx); free(qy); free(gx); free(gy); free(gt);
+}
+
+static void test_dfun(void)
+{
+  CHECK_NEAR(c2g_dfun(0.0f, 1e4f, 0), 1.0, 0.0);
+  CHECK_NEAR(c2g_dfun(0.01f, 1e4f, 0), 1.0 / 101.0, 1e-7); /* colourlab: 1/(1+lambda/1e-2^2) */
+  CHECK_NEAR(c2g_dfun(0.01f, 1e4f, 1), 0.5, 1e-7);         /* paper Eq. 7: 1/(1+kappa lambda^2) */
+}
+
+static void test_tensor_neutral_ramp(void)
+{
+  const int w = 64, h = 16, stride = 3;
+  float *img = make_gray_ramp(w, h, stride);
+  for(int metric = 0; metric < 2; metric++)
+  {
+    c2g_gradient_params_t p = grad_defaults(stride);
+    p.metric = metric;
+    p.sigma = 0.0f;
+    c2g_gradient_fields_t f;
+    CHECK(c2g_gradient_fields(img, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p, &f, 1) == 0);
+    int bad = 0;
+    for(int j = 0; j < h; j++)
+      for(int i = 1; i < w - 2; i++)
+      {
+        const int k = j * w + i;
+        /* lambda1 = |dL_m/dx|^2 (raw units), lambda2 = 0, e1 = +x */
+        float m0[3], m1[3], lab0[3], lab1[3];
+        c2g_rgb_to_lab(&p.cs, img + 3 * k, lab0);
+        c2g_rgb_to_lab(&p.cs, img + 3 * (k + 1), lab1);
+        if(metric) { c2g_lab_to_din99(lab0, m0); c2g_lab_to_din99(lab1, m1); }
+        else { memcpy(m0, lab0, sizeof(m0)); memcpy(m1, lab1, sizeof(m1)); }
+        const float dl = (m1[0] - m0[0]) / 100.0f; /* units where white = 1 */
+        bad += fabsf(f.lam1[k] - dl * dl) > 1e-3f * dl * dl + 1e-10f;
+        bad += fabsf(f.lam2[k]) > 1e-4f * dl * dl + 1e-10f;
+        bad += f.e1x[k] < 0.999f;
+        /* neutral: target gradient is the plain L* gradient */
+        bad += fabsf(f.vx[k] - (f.c0[k + 1] - f.c0[k])) > 1e-5f;
+        bad += fabsf(f.vy[k]) > 1e-6f;
+      }
+    CHECK(bad == 0);
+    c2g_gradient_fields_free(&f);
+  }
+  free(img);
+}
+
+static void test_tensor_sign_alignment(void)
+{
+  /* isoluminant red -> green step, plus a small L* ramp going down: e1 must
+   * follow -x where L* decreases */
+  const int w = 32, h = 8, stride = 3;
+  float *img = malloc(sizeof(float) * 3 * w * h);
+  c2g_colorspace_t cs;
+  c2g_colorspace_init(&cs, c2g_srgb_to_xyz_d65);
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+    {
+      const float v = 0.5f - 0.01f * x;
+      float *px = img + 3 * (y * w + x);
+      px[0] = px[1] = px[2] = v;
+    }
+  c2g_gradient_params_t p = grad_defaults(stride);
+  p.sigma = 0.0f;
+  c2g_gradient_fields_t f;
+  c2g_gradient_fields(img, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p, &f, 1);
+  int bad = 0;
+  for(int k = 0; k < w * h; k++)
+    if(k % w < w - 2) bad += f.e1x[k] > -0.999f || f.vx[k] >= 0.0f;
+  CHECK(bad == 0);
+  c2g_gradient_fields_free(&f);
+  free(img);
+}
+
+static void test_solver_manufactured(void)
+{
+  /* random SPD diffusion tensors with strong contrast, b = A x*: PCG recovers x* */
+  const int w = 97, h = 75, n = w * h;
+  float *d11 = malloc(sizeof(float) * n), *d12 = malloc(sizeof(float) * n), *d22 = malloc(sizeof(float) * n);
+  float *xs = malloc(sizeof(float) * n), *b = malloc(sizeof(float) * n), *x = calloc(n, sizeof(float));
+  for(int k = 0; k < n; k++)
+  {
+    const int i = k % w, j = k / w;
+    /* edge-stopping like the real D: small values along a few curves */
+    const float edge = (abs(i - 40) < 2 || abs(j - 30 - i / 3) < 2) ? 1e-4f : 1.0f;
+    const float th = 6.2832f * c2g_hash_to_unit(c2g_hash4(5, k, 0, 0));
+    const float l1 = edge * (0.2f + 0.8f * c2g_hash_to_unit(c2g_hash4(6, k, 0, 0))), l2 = edge;
+    const float c = cosf(th), s = sinf(th);
+    d11[k] = l1 * c * c + l2 * s * s;
+    d12[k] = (l1 - l2) * c * s;
+    d22[k] = l1 * s * s + l2 * c * c;
+    xs[k] = 0.5f + 0.3f * sinf(0.11f * i) * cosf(0.07f * j) + 0.1f * (i > 40);
+  }
+  c2g__op0_apply(d11, d12, d22, w, h, xs, b);
+  int iters = 0;
+  double res = 0.0;
+  c2g__pcg_solve(d11, d12, d22, w, h, b, x, 500, 1e-6, &iters, &res);
+  CHECK(res < 1e-6);
+  CHECK(iters < 200);
+  double mx = 0.0, ms = 0.0, err = 0.0;
+  for(int k = 0; k < n; k++) { mx += x[k]; ms += xs[k]; }
+  for(int k = 0; k < n; k++) err = fmax(err, fabs((x[k] - mx / n) - (xs[k] - ms / n)));
+  CHECK(err < 1e-3);
+  printf("  pcg iterations %d, residual %.2e, max err %.2e\n", iters, res, err);
+  free(d11); free(d12); free(d22); free(xs); free(b); free(x);
+}
+
+static void test_solver_shifted(void)
+{
+  /* (I + tau A) x* = b, large tau, strong coefficient contrast */
+  const int w = 120, h = 90, n = w * h;
+  float *d11 = malloc(sizeof(float) * n), *d12 = malloc(sizeof(float) * n), *d22 = malloc(sizeof(float) * n);
+  float *xs = malloc(sizeof(float) * n), *b = malloc(sizeof(float) * n), *x = calloc(n, sizeof(float));
+  for(int k = 0; k < n; k++)
+  {
+    const int i = k % w, j = k / w;
+    const float edge = (abs(i - 50) < 2 || abs(j - 20 - i / 2) < 2) ? 1e-4f : 1.0f;
+    d11[k] = edge;
+    d12[k] = 0.3f * edge;
+    d22[k] = edge;
+    xs[k] = 0.4f + 0.3f * sinf(0.05f * i) + 0.2f * (j > 40);
+  }
+  const c2g__op_t op = { d11, d12, d22, w, h, 1.0f, 5000.0f };
+  c2g__op_apply(&op, xs, b);
+  c2g__mg_t mg;
+  c2g__mg_build(&mg, &op);
+  int iters = 0;
+  double res = 0.0;
+  c2g__pcg_run(&mg, b, x, 500, 1e-6, &iters, &res);
+  c2g__mg_free(&mg);
+  double err = 0.0;
+  for(int k = 0; k < n; k++) err = fmax(err, fabs(x[k] - xs[k]));
+  CHECK(res < 1e-6);
+  CHECK(err < 1e-3);
+  printf("  shifted pcg iterations %d, residual %.2e, max err %.2e\n", iters, res, err);
+  free(d11); free(d12); free(d22); free(xs); free(b); free(x);
+}
+
+static void test_gradient_radius_zero_is_lstar(void)
+{
+  const int w = 64, h = 48, stride = 3;
+  c2g_colorspace_t cs;
+  c2g_colorspace_init(&cs, c2g_srgb_to_xyz_d65);
+  float *img = make_texture(w, h, stride), *g = malloc(sizeof(float) * w * h);
+  c2g_gradient_params_t p = grad_defaults(stride);
+  p.radius = 0.0f;
+  c2g_gradient(img, g, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p);
+  float err = 0.0f;
+  for(int k = 0; k < w * h; k++)
+  {
+    float lab[3];
+    c2g_rgb_to_lab(&cs, img + 3 * k, lab);
+    err = fmaxf(err, fabsf(c2g_lstar_from_y(g[k]) - lab[0]));
+  }
+  CHECK(err < 1e-3f);
+  free(g);
+  free(img);
+}
+
+static void test_gradient_neutral_identity(void)
+{
+  const int w = 200, h = 24, stride = 4;
+  float *img = make_gray_ramp(w, h, stride);
+  float *g = malloc(sizeof(float) * w * h);
+  for(int metric = 0; metric < 2; metric++)
+    for(int mag = 0; mag < 2; mag++)
+    {
+      c2g_gradient_params_t p = grad_defaults(stride);
+      p.metric = metric;
+      p.magnitude = mag;
+      c2g_gradient(img, g, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p);
+      float err = 0.0f;
+      for(int k = 0; k < w * h; k++) err = fmaxf(err, fabsf(g[k] - img[stride * k]));
+      CHECK(err < 1e-3f);
+    }
+  free(g);
+  free(img);
+}
+
+static void test_gradient_uniform(void)
+{
+  const int w = 40, h = 30, stride = 3;
+  float *img = malloc(sizeof(float) * 3 * w * h), *g = malloc(sizeof(float) * w * h);
+  for(int k = 0; k < w * h; k++) { img[3 * k] = 0.6f; img[3 * k + 1] = 0.3f; img[3 * k + 2] = 0.1f; }
+  c2g_gradient_params_t p = grad_defaults(stride);
+  c2g_gradient(img, g, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p);
+  c2g_colorspace_t cs;
+  c2g_colorspace_init(&cs, c2g_srgb_to_xyz_d65);
+  const float Y = c2g_luminance(&cs, img);
+  float err = 0.0f;
+  for(int k = 0; k < w * h; k++) err = fmaxf(err, fabsf(g[k] - Y));
+  CHECK(err < 1e-5f);
+  free(g);
+  free(img);
+}
+
+static void test_gradient_isoluminant_and_mean(void)
+{
+  const int w = 128, h = 64, stride = 3;
+  c2g_colorspace_t cs;
+  c2g_colorspace_init(&cs, c2g_srgb_to_xyz_d65);
+  float *img = make_isoluminant(w, h, stride, &cs), *g = malloc(sizeof(float) * w * h);
+  for(int metric = 0; metric < 2; metric++)
+  {
+    c2g_gradient_params_t p = grad_defaults(stride);
+    p.metric = metric;
+    c2g_gradient(img, g, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p);
+    const float l_left = c2g_lstar_from_y(g[h / 2 * w + 10]), l_right = c2g_lstar_from_y(g[h / 2 * w + w - 10]);
+    CHECK(fabsf(l_left - l_right) > 5.0f);
+    /* mean lightness is anchored to the mean L* (no clipping here) */
+    double ml = 0.0, ml0 = 0.0;
+    for(int k = 0; k < w * h; k++)
+    {
+      float lab[3];
+      c2g_rgb_to_lab(&cs, img + 3 * k, lab);
+      ml0 += lab[0];
+      ml += c2g_lstar_from_y(g[k]);
+    }
+    CHECK_NEAR(ml / (w * h), ml0 / (w * h), 0.05);
+    CHECK(p.iterations > 0 && p.residual <= p.tol);
+    printf("  isoluminant metric %d: dL* %.1f, %d PCG iterations\n", metric, fabsf(l_left - l_right), p.iterations);
+  }
+  free(g);
+  free(img);
+}
+
+static void test_gradient_scale_and_determinism(void)
+{
+  /* random colour blocks of 16 px (4 px at 1/4 scale): every block edge is a
+   * hard colour edge, a worst case for resampling. Measured MAD: 0.0105 here,
+   * 0.017 with 8 px blocks, 0.006 with 32 px; STRESS gives 0.009-0.010. */
+  const int w = 256, h = 256, stride = 4, f = 4;
+  float *img = make_texture_bs(w, h, stride, 16);
+  c2g_gradient_params_t p = grad_defaults(stride);
+  float *full = malloc(sizeof(float) * w * h), *again = malloc(sizeof(float) * w * h);
+  c2g_gradient(img, full, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p);
+  c2g_gradient(img, again, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p);
+  CHECK(memcmp(full, again, sizeof(float) * w * h) == 0);
+  float *full_small = box_down(full, w, h, 1, f), *img_small = box_down(img, w, h, stride, f);
+  float *small = malloc(sizeof(float) * (w / f) * (h / f));
+  c2g_gradient(img_small, small, (c2g_roi_t){ w / f, h / f, 0.0f, 0.0f, 1.0f / f }, &p);
+  double mad = 0.0;
+  for(int k = 0; k < (w / f) * (h / f); k++)
+    mad += fabs(c2g_lstar_from_y(full_small[k]) - c2g_lstar_from_y(small[k])) / 100.0;
+  mad /= (w / f) * (h / f);
+  printf("  gradient full vs 1/4 MAD (L*/100) %.4f\n", mad);
+  CHECK(mad < 0.015);
+  free(small); free(img_small); free(full_small); free(again); free(full); free(img);
+}
+
 int main(void)
 {
   RUN(test_srgb_transfer);
@@ -668,6 +998,19 @@ int main(void)
   RUN(test_stress_uniform);
   RUN(test_stress_gray_ramp);
   RUN(test_stress_enhance_and_deterministic);
+  RUN(test_gradient_defaults);
+  RUN(test_gauss_blur);
+  RUN(test_grad_adjoint);
+  RUN(test_dfun);
+  RUN(test_tensor_neutral_ramp);
+  RUN(test_tensor_sign_alignment);
+  RUN(test_solver_manufactured);
+  RUN(test_solver_shifted);
+  RUN(test_gradient_radius_zero_is_lstar);
+  RUN(test_gradient_neutral_identity);
+  RUN(test_gradient_uniform);
+  RUN(test_gradient_isoluminant_and_mean);
+  RUN(test_gradient_scale_and_determinism);
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

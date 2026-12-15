@@ -207,3 +207,75 @@ def global_estimate(rgb_lin, variant="rtcpd", encoding="perceptual", m=SRGB_TO_X
         objs = np.array([rtcpd_energy(enc, delta, pa, pb, c) for c in cand])
     best = int(np.argmin(objs))
     return cand[best], objs[best], objs
+
+
+# --------------------------------------------------------------------------
+# Gradient domain (Farup 2018), explicit reference scheme. Independent of the
+# C code: eigen-decomposition with numpy.linalg.eigh. Unsmoothed tensor
+# (sigma = 0), forward differences zero on the last column/row, backward
+# divergence as their exact negative transpose, c = L*/100, clip each step.
+# lambda is in units where white = 1 (metric / 100), per pixel at scale 1.
+
+def _grad_fwd(u):
+    gx = np.zeros_like(u)
+    gy = np.zeros_like(u)
+    gx[..., :, :-1] = u[..., :, 1:] - u[..., :, :-1]
+    gy[..., :-1, :] = u[..., 1:, :] - u[..., :-1, :]
+    return gx, gy
+
+
+def _div_bwd(qx, qy):
+    """-(G^T q) for the masked forward gradient G."""
+    d = np.zeros_like(qx)
+    d[:, :-1] += qx[:, :-1]
+    d[:, 1:] -= qx[:, :-1]
+    d[:-1, :] += qy[:-1, :]
+    d[1:, :] -= qy[:-1, :]
+    return d
+
+
+def gradient_fields(rgb_lin, metric="din99", magnitude=0, kappa=1e4, dform=0, strength=1.0,
+                    diffusion=0, m=SRGB_TO_XYZ):
+    lab = rgb_to_lab(rgb_lin, m)
+    u = lab_to_din99(lab) if metric == "din99" else lab
+    u = np.moveaxis(u / 100.0, -1, 0)
+    L = lab[..., 0] / 100.0
+    gx, gy = _grad_fwd(u)
+    S = np.empty(L.shape + (2, 2))
+    S[..., 0, 0] = (gx * gx).sum(0)
+    S[..., 0, 1] = S[..., 1, 0] = (gx * gy).sum(0)
+    S[..., 1, 1] = (gy * gy).sum(0)
+    lam, E = np.linalg.eigh(S)  # ascending
+    l2 = np.maximum(lam[..., 0], 0.0)
+    l1 = np.maximum(lam[..., 1], 0.0)
+    e1 = E[..., :, 1]
+    glx, gly = _grad_fwd(L)
+    sgn = np.where(e1[..., 0] * glx + e1[..., 1] * gly < 0, -1.0, 1.0)
+    e1 = e1 * sgn[..., None]
+    mag = np.sqrt(np.maximum(l1 - l2, 0.0) if magnitude else l1)
+    vx = glx + strength * (e1[..., 0] * mag - gx[0])
+    vy = gly + strength * (e1[..., 1] * mag - gy[0])
+    if diffusion:
+        d11, d12, d22 = np.ones_like(L), np.zeros_like(L), np.ones_like(L)
+    else:
+        def dfun(lmb):
+            return 1.0 / (1.0 + kappa * (lmb * lmb if dform else lmb))
+        da, db = dfun(l1), dfun(l2)
+        ex, ey = e1[..., 0], e1[..., 1]
+        d11 = da * ex * ex + db * ey * ey
+        d12 = (da - db) * ex * ey
+        d22 = da * ey * ey + db * ex * ex
+    return L, vx, vy, d11, d12, d22
+
+
+def gradient_explicit(rgb_lin, nit, dt=0.25, **kw):
+    """Explicit Euler (paper / colourlab c2g_diffusion); returns linear Y."""
+    c, vx, vy, d11, d12, d22 = gradient_fields(rgb_lin, **kw)
+    c = c.copy()
+    for _ in range(nit):
+        gx, gy = _grad_fwd(c)
+        gx -= vx
+        gy -= vy
+        c += dt * _div_bwd(d11 * gx + d12 * gy, d12 * gx + d22 * gy)
+        np.clip(c, 0.0, 1.0, out=c)
+    return y_from_lstar(100.0 * c)

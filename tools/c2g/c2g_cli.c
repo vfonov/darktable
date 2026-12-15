@@ -124,7 +124,7 @@ static double now_ms(void)
 static void usage(void)
 {
   fprintf(stderr,
-          "usage: c2g_cli --method none|luminance|global|gcs|poly|stress [options] in.tif out.tif\n"
+          "usage: c2g_cli --method none|luminance|global|gcs|poly|stress|gradient [options] in.tif out.tif\n"
           "  global (= rtcpd): Lu/Xu/Jia real-time bimodal energy; gcs: GcsDecolor2\n"
           "  poly: 9-term polynomial model as in OpenCV cv::decolor (min-max normalised)\n"
           "  --strength S         blend luminance (0) -> method (1), default 1\n"
@@ -136,6 +136,11 @@ static void usage(void)
           "  --origin X0,Y0       full-image coordinates of the input's top-left pixel\n"
           "  stress: --radius R (300, full-res px) --samples N (4) --iterations N (10)\n"
           "          --enhance-shadows; GEGL works on linear data: use --encoding linear\n"
+          "  gradient (Farup 2018 anisotropic diffusion of the colour gradient):\n"
+          "          --grad-strength S (1) --sigma S (2, full-res px) --grad-radius R (100, full-res px)\n"
+          "          --steps N (4) --metric lab|din99 (din99) --magnitude eq2|eq3 (eq2)\n"
+          "          --diffusion aniso|iso --kappa K (1e4) --dform code|paper (code)\n"
+          "          --solver implicit|steady|explicit --max-iter N (200) --tol T (1e-5) --dt T (0.25)\n"
           "  --out16              write 16-bit sRGB-encoded instead of float linear\n"
           "  --time               print time_ms=<processing time>\n");
 }
@@ -150,6 +155,8 @@ int main(int argc, char **argv)
   float scale = 1.0f, x0 = 0.0f, y0 = 0.0f;
   c2g_stress_params_t sp;
   c2g_stress_params_init(&sp);
+  c2g_gradient_params_t gp;
+  c2g_gradient_params_init(&gp, c2g_srgb_to_xyz_d65);
 
   for(int i = 1; i < argc; i++)
   {
@@ -180,6 +187,50 @@ int main(int argc, char **argv)
     else if(!strcmp(a, "--samples")) sp.samples = atoi(NEXT());
     else if(!strcmp(a, "--iterations")) sp.iterations = atoi(NEXT());
     else if(!strcmp(a, "--enhance-shadows")) sp.enhance_shadows = 1;
+    else if(!strcmp(a, "--grad-strength")) gp.strength = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--sigma")) gp.sigma = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--grad-radius")) gp.radius = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--steps")) gp.steps = atoi(NEXT());
+    else if(!strcmp(a, "--metric"))
+    {
+      const char *v = NEXT();
+      if(!strcmp(v, "lab")) gp.metric = C2G_METRIC_LAB;
+      else if(!strcmp(v, "din99")) gp.metric = C2G_METRIC_DIN99;
+      else die("unknown metric", v);
+    }
+    else if(!strcmp(a, "--magnitude"))
+    {
+      const char *v = NEXT();
+      if(!strcmp(v, "eq2")) gp.magnitude = 0;
+      else if(!strcmp(v, "eq3")) gp.magnitude = 1;
+      else die("unknown magnitude", v);
+    }
+    else if(!strcmp(a, "--diffusion"))
+    {
+      const char *v = NEXT();
+      if(!strcmp(v, "aniso")) gp.diffusion = 0;
+      else if(!strcmp(v, "iso")) gp.diffusion = 1;
+      else die("unknown diffusion", v);
+    }
+    else if(!strcmp(a, "--kappa")) gp.kappa = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--dform"))
+    {
+      const char *v = NEXT();
+      if(!strcmp(v, "code")) gp.dform = 0;
+      else if(!strcmp(v, "paper")) gp.dform = 1;
+      else die("unknown dform", v);
+    }
+    else if(!strcmp(a, "--solver"))
+    {
+      const char *v = NEXT();
+      if(!strcmp(v, "implicit")) gp.solver = C2G_SOLVER_IMPLICIT;
+      else if(!strcmp(v, "steady")) gp.solver = C2G_SOLVER_STEADY;
+      else if(!strcmp(v, "explicit")) gp.solver = C2G_SOLVER_EXPLICIT;
+      else die("unknown solver", v);
+    }
+    else if(!strcmp(a, "--max-iter")) gp.max_iter = atoi(NEXT());
+    else if(!strcmp(a, "--tol")) gp.tol = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--dt")) gp.dt = strtof(NEXT(), NULL);
     else if(!strcmp(a, "--out16")) out16 = 1;
     else if(!strcmp(a, "--time")) show_time = 1;
     else if(!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
@@ -243,6 +294,14 @@ int main(int argc, char **argv)
     const c2g_roi_t roi = { img.width, img.height, x0, y0, scale };
     c2g_stress(img.rgb, gray, roi, &sp);
     c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
+  }
+  else if(!strcmp(method, "gradient"))
+  {
+    gp.stride = 3;
+    const c2g_roi_t roi = { img.width, img.height, x0, y0, scale };
+    if(c2g_gradient(img.rgb, gray, roi, &gp)) die("out of memory", method);
+    c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
+    printf("pcg_iterations=%d residual=%.3g\n", gp.iterations, gp.residual);
   }
   else
     die("unknown method", method);

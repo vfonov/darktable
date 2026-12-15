@@ -158,5 +158,33 @@ class TestSolverStages(GradientCase):
                     self.assertLess(mx, 1e-4, pair)
 
 
+# acceptance (user decision): mean < 1e-4, p99.9 < 1e-3, max < 5e-3 on the
+# linear output; looser than the 1e-4 used for global and STRESS because the
+# CG iterates depend on float summation order and on -cl-fast-relaxed-math
+# trigonometry (eigenvector angle)
+GRAD_TOL = (1e-4, 1e-3, 5e-3)
+GRAD_CASES = {
+    "default": [],
+    "lab": ["metric=0"],
+    "iso": ["iso=1"],
+    "eq3": ["eq3=1"],
+    "scaled": ["scale=0.25", "sigma=4"],
+}
+
+
+class TestGradient(GradientCase):
+    def test_gradient(self):
+        for name, src in self.inputs.items():
+            for case, opts in GRAD_CASES.items():
+                outs = self.run_all("gradient", src, f"{name}_{case}", opts)
+                rgb = {d: o.reshape(-1, 4)[:, :3] for d, o in outs.items()}
+                res = self.report("gradient", name, case[:6], rgb)
+                with self.subTest(image=name, case=case):
+                    for pair, (mean, p999, mx) in res.items():
+                        self.assertLess(mean, GRAD_TOL[0], pair)
+                        self.assertLess(p999, GRAD_TOL[1], pair)
+                        self.assertLess(mx, GRAD_TOL[2], pair)
+
+
 if __name__ == "__main__":
     unittest.main()

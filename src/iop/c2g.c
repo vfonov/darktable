@@ -28,11 +28,11 @@
 #include "common/imagebuf.h"
 #include "common/iop_profile.h"
 #include "common/math.h"
+#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "develop/tiling.h"
-#include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
 
@@ -98,6 +98,12 @@ typedef struct dt_iop_c2g_params_t
 } dt_iop_c2g_params_t;
 
 typedef dt_iop_c2g_params_t dt_iop_c2g_data_t;
+
+typedef struct dt_iop_c2g_global_data_t
+{
+  int kernel_global, kernel_encode, kernel_stress;
+  float *lut_cos, *lut_sin; // STRESS golden-angle tables (host copy)
+} dt_iop_c2g_global_data_t;
 
 typedef enum dt_iop_c2g_estimate_state_t
 {
@@ -192,8 +198,13 @@ void commit_params(dt_iop_module_t *self,
 {
   memcpy(piece->data, p1, sizeof(dt_iop_c2g_params_t));
   const dt_iop_c2g_data_t *d = piece->data;
-  // the gradient solver needs the whole image: it cannot be tiled
-  if(d->method == C2G_GRADIENT) piece->process_tiling_ready = FALSE;
+  if(d->method == C2G_GRADIENT)
+  {
+    // the gradient solver needs the whole image: it cannot be tiled
+    piece->process_tiling_ready = FALSE;
+    // and it has no OpenCL path yet
+    piece->process_cl_ready = FALSE;
+  }
 }
 
 void modify_roi_in(dt_iop_module_t *self,
@@ -390,6 +401,120 @@ void process(dt_iop_module_t *self,
   dt_free_align(Y);
 }
 
+#ifdef HAVE_OPENCL
+int process_cl(dt_iop_module_t *self,
+               dt_dev_pixelpipe_iop_t *piece,
+               cl_mem dev_in,
+               cl_mem dev_out,
+               const dt_iop_roi_t *const roi_in,
+               const dt_iop_roi_t *const roi_out)
+{
+  const dt_iop_c2g_data_t *d = piece->data;
+  const dt_iop_c2g_global_data_t *gd = self->global_data;
+  const int devid = piece->pipe->devid;
+  const int W = roi_in->width, H = roi_in->height;
+  const int wo = roi_out->width, ho = roi_out->height;
+  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+
+  float m[3][3];
+  _work_matrix(self, piece->pipe, m);
+  c2g_colorspace_t cs;
+  c2g_colorspace_init(&cs, m);
+  dt_aligned_pixel_t yrow = { cs.rgb_to_xyz[1][0] * cs.inv_white[1], cs.rgb_to_xyz[1][1] * cs.inv_white[1],
+                              cs.rgb_to_xyz[1][2] * cs.inv_white[1], 0.0f };
+  const float strength = d->strength;
+  const int enc = d->encoding;
+
+  if(_is_global(d->method))
+  {
+    dt_iop_c2g_gui_data_t *g = self->gui_data;
+    if(g && dt_pipe_is_preview(piece->pipe))
+    {
+      dt_iop_gui_enter_critical_section(self);
+      const gboolean requested = g->estimate_state == C2G_ESTIMATE_REQUESTED;
+      dt_iop_gui_leave_critical_section(self);
+      if(requested)
+      {
+        // the estimate is CPU code: read the preview buffer back
+        float *host = dt_alloc_align_float((size_t)4 * W * H);
+        if(!host) return DT_OPENCL_SYSMEM_ALLOCATION;
+        err = dt_opencl_copy_image_to_host(devid, host, dev_in, W, H, 4 * sizeof(float));
+        if(err == CL_SUCCESS) _estimate_on_preview(self, piece, host, roi_in, m);
+        dt_free_align(host);
+        if(err != CL_SUCCESS) return err;
+      }
+    }
+    dt_aligned_pixel_t w = { d->weights[0], d->weights[1], d->weights[2], 0.0f };
+    return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_global, wo, ho, CLARG(dev_in), CLARG(dev_out),
+                                            CLARG(wo), CLARG(ho), CLARG(w), CLARG(enc), CLARG(yrow),
+                                            CLARG(strength));
+  }
+
+  // STRESS (the gradient method is CPU only, see commit_params)
+  cl_mem dev_enc = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 3 * W * H);
+  cl_mem dev_cos = dt_opencl_alloc_device_buffer(devid, sizeof(float) * C2G_STRESS_ANGLE_PRIME);
+  cl_mem dev_sin = dt_opencl_alloc_device_buffer(devid, sizeof(float) * C2G_STRESS_ANGLE_PRIME);
+  if(!dev_enc || !dev_cos || !dev_sin) goto cleanup;
+  err = dt_opencl_write_buffer_to_device(devid, gd->lut_cos, dev_cos, 0,
+                                         sizeof(float) * C2G_STRESS_ANGLE_PRIME, TRUE);
+  if(err != CL_SUCCESS) goto cleanup;
+  err = dt_opencl_write_buffer_to_device(devid, gd->lut_sin, dev_sin, 0,
+                                         sizeof(float) * C2G_STRESS_ANGLE_PRIME, TRUE);
+  if(err != CL_SUCCESS) goto cleanup;
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_encode, W, H, CLARG(dev_in), CLARG(dev_enc),
+                                         CLARG(W), CLARG(H), CLARG(enc));
+  if(err != CL_SUCCESS) goto cleanup;
+  {
+    c2g_stress_params_t sp;
+    c2g_stress_params_init(&sp);
+    const float scale = _buffer_scale(piece, roi_in);
+    const float x0 = roi_in->x / scale, y0 = roi_in->y / scale;
+    const int ox = roi_in->x, oy = roi_in->y; // = lrintf(x0 * scale)
+    const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
+    const float radius_px = d->radius * scale;
+    const int samples = d->samples, iterations = d->iterations, enhance = d->enhance_shadows ? 1 : 0;
+    const uint64_t seed = sp.seed;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_stress, wo, ho, CLARG(dev_in), CLARG(dev_enc),
+                                           CLARG(dev_out), CLARG(W), CLARG(H), CLARG(wo), CLARG(ho),
+                                           CLARG(dx), CLARG(dy), CLARG(ox), CLARG(oy), CLARG(x0), CLARG(y0),
+                                           CLARG(scale), CLARG(radius_px), CLARG(samples), CLARG(iterations),
+                                           CLARG(enhance), CLARG(enc), CLARG(seed), CLARG(dev_cos),
+                                           CLARG(dev_sin), CLARG(yrow), CLARG(strength));
+  }
+
+cleanup:
+  dt_opencl_release_mem_object(dev_enc);
+  dt_opencl_release_mem_object(dev_cos);
+  dt_opencl_release_mem_object(dev_sin);
+  return err;
+}
+#endif
+
+void init_global(dt_iop_module_so_t *self)
+{
+  const int program = 42; // c2g.cl, from programs.conf
+  dt_iop_c2g_global_data_t *gd = malloc(sizeof(dt_iop_c2g_global_data_t));
+  self->data = gd;
+  gd->kernel_global = dt_opencl_create_kernel(program, "c2g_global");
+  gd->kernel_encode = dt_opencl_create_kernel(program, "c2g_encode");
+  gd->kernel_stress = dt_opencl_create_kernel(program, "c2g_stress");
+  gd->lut_cos = dt_alloc_align_float(C2G_STRESS_ANGLE_PRIME);
+  gd->lut_sin = dt_alloc_align_float(C2G_STRESS_ANGLE_PRIME);
+  if(gd->lut_cos && gd->lut_sin) c2g_stress_luts(gd->lut_cos, gd->lut_sin);
+}
+
+void cleanup_global(dt_iop_module_so_t *self)
+{
+  dt_iop_c2g_global_data_t *gd = self->data;
+  dt_opencl_free_kernel(gd->kernel_global);
+  dt_opencl_free_kernel(gd->kernel_encode);
+  dt_opencl_free_kernel(gd->kernel_stress);
+  dt_free_align(gd->lut_cos);
+  dt_free_align(gd->lut_sin);
+  free(self->data);
+  self->data = NULL;
+}
+
 /* ---- GUI ---------------------------------------------------------------- */
 
 static void _estimate_clicked(GtkButton *button, dt_iop_module_t *self)
@@ -429,6 +554,8 @@ static void _preview_pipe_finished(gpointer instance, dt_iop_module_t *self)
   if(!done) return;
 
   memcpy(p->weights, w, sizeof(w));
+  dt_print(DT_DEBUG_PARAMS, "[c2g] estimated weights (method %d): %.4f %.4f %.4f",
+           p->method, w[0], w[1], w[2]);
   DT_ENTER_GUI_UPDATE();
   for(int c = 0; c < 3; c++) dt_bauhaus_slider_set(g->weights[c], p->weights[c]);
   DT_LEAVE_GUI_UPDATE();
@@ -501,10 +628,10 @@ void gui_init(dt_iop_module_t *self)
     dt_bauhaus_slider_set_digits(g->weights[c], 3);
     dt_bauhaus_widget_set_label(g->weights[c], NULL, wlabels[c]);
   }
-  g->estimate = dt_action_button_new(NULL, N_("estimate from image"), _estimate_clicked, self,
-                                     _("estimate the weights on the whole image (preview)\n"
-                                       "and store them in the history"), 0, 0);
-  dt_gui_box_add(self->widget, g->estimate);
+  g->estimate = dt_iop_button_new(self, N_("estimate from image"), G_CALLBACK(_estimate_clicked), FALSE,
+                                  0, 0, NULL, 0, self->widget);
+  gtk_widget_set_tooltip_text(g->estimate, _("estimate the weights on the whole image (preview)\n"
+                                             "and store them in the history"));
 
   // gradient
   g->box_gradient = self->widget = dt_gui_vbox();

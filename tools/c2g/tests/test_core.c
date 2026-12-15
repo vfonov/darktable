@@ -409,6 +409,238 @@ static void test_poly_isoluminant_and_deterministic(void)
   free(img);
 }
 
+/* ---------------------------------------------------------------- STRESS */
+
+/* textured colour test image: smooth colour field plus hashed noise blocks */
+static float *make_texture(int w, int h, int stride)
+{
+  float *img = malloc(sizeof(float) * stride * w * h);
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+    {
+      float *p = img + stride * ((size_t)y * w + x);
+      const uint64_t hb = c2g_hash4(7, (uint64_t)(x / 8), (uint64_t)(y / 8), 0);
+      const float n = c2g_hash_to_unit(hb);
+      p[0] = 0.15f + 0.6f * x / w * n;
+      p[1] = 0.2f + 0.5f * (1.0f - n) * y / h;
+      p[2] = 0.1f + 0.4f * n;
+      for(int c = 3; c < stride; c++) p[c] = 1.0f;
+    }
+  return img;
+}
+
+static c2g_stress_params_t stress_defaults(float radius, int stride)
+{
+  c2g_stress_params_t p;
+  c2g_stress_params_init(&p);
+  p.radius = radius;
+  p.stride = stride;
+  return p;
+}
+
+static void test_stress_defaults(void)
+{
+  c2g_stress_params_t p;
+  c2g_stress_params_init(&p);
+  CHECK_NEAR(p.radius, 300.0, 0.0);
+  CHECK(p.samples == 4);
+  CHECK(p.iterations == 10);
+  CHECK(p.enhance_shadows == 0);
+}
+
+static void test_stress_sample_stateless(void)
+{
+  /* same (pixel, attempt) -> same offset, independent of call order */
+  float lut_c[C2G_STRESS_ANGLE_PRIME], lut_s[C2G_STRESS_ANGLE_PRIME];
+  c2g_stress_luts(lut_c, lut_s);
+  float a1[2], b1[2], a2[2], b2[2];
+  c2g_stress_offset(99, 12, 34, 5, 100.0f, lut_c, lut_s, a1);
+  c2g_stress_offset(99, 56, 78, 9, 100.0f, lut_c, lut_s, b1);
+  c2g_stress_offset(99, 56, 78, 9, 100.0f, lut_c, lut_s, b2);
+  c2g_stress_offset(99, 12, 34, 5, 100.0f, lut_c, lut_s, a2);
+  CHECK(a1[0] == a2[0] && a1[1] == a2[1]);
+  CHECK(b1[0] == b2[0] && b1[1] == b2[1]);
+  CHECK(a1[0] != b1[0]);
+  /* radius distribution: r = u^2 R, so mean r = R/3 */
+  double sum = 0.0;
+  for(int a = 0; a < 20000; a++)
+  {
+    float o[2];
+    c2g_stress_offset(99, 1, 2, a, 100.0f, lut_c, lut_s, o);
+    sum += sqrt(o[0] * o[0] + o[1] * o[1]);
+  }
+  CHECK_NEAR(sum / 20000.0, 100.0 / 3.0, 1.0);
+}
+
+static void test_stress_tiled_equals_whole(void)
+{
+  const int w = 160, h = 120, stride = 4;
+  float *img = make_texture(w, h, stride);
+  c2g_stress_params_t p = stress_defaults(20.0f, stride);
+  float *whole = malloc(sizeof(float) * w * h);
+  const c2g_roi_t roi = { w, h, 0.0f, 0.0f, 1.0f };
+  c2g_stress(img, whole, roi, &p);
+
+  const int m = c2g_stress_margin(&p, 1.0f);
+  CHECK(m >= 21);
+  int mismatches = 0;
+  for(int ty = 0; ty < 2; ty++)
+    for(int tx = 0; tx < 2; tx++)
+    {
+      /* output tile [ox0, ox1) x [oy0, oy1), input tile expanded by the margin, clamped */
+      const int ox0 = tx * w / 2, ox1 = (tx + 1) * w / 2, oy0 = ty * h / 2, oy1 = (ty + 1) * h / 2;
+      const int ix0 = ox0 - m < 0 ? 0 : ox0 - m, ix1 = ox1 + m > w ? w : ox1 + m;
+      const int iy0 = oy0 - m < 0 ? 0 : oy0 - m, iy1 = oy1 + m > h ? h : oy1 + m;
+      const int tw = ix1 - ix0, th = iy1 - iy0;
+      float *tin = malloc(sizeof(float) * stride * tw * th), *tout = malloc(sizeof(float) * tw * th);
+      for(int y = 0; y < th; y++)
+        memcpy(tin + (size_t)stride * y * tw, img + (size_t)stride * ((iy0 + y) * w + ix0), sizeof(float) * stride * tw);
+      const c2g_roi_t troi = { tw, th, (float)ix0, (float)iy0, 1.0f };
+      c2g_stress(tin, tout, troi, &p);
+      for(int y = oy0; y < oy1; y++)
+        for(int x = ox0; x < ox1; x++)
+          mismatches += tout[(y - iy0) * tw + (x - ix0)] != whole[y * w + x];
+      free(tin);
+      free(tout);
+    }
+  CHECK(mismatches == 0);
+  free(whole);
+  free(img);
+}
+
+static double corr(const float *a, const float *b, size_t n)
+{
+  double ma = 0, mb = 0, sab = 0, saa = 0, sbb = 0;
+  for(size_t i = 0; i < n; i++) { ma += a[i]; mb += b[i]; }
+  ma /= n;
+  mb /= n;
+  for(size_t i = 0; i < n; i++)
+  {
+    sab += (a[i] - ma) * (b[i] - mb);
+    saa += (a[i] - ma) * (a[i] - ma);
+    sbb += (b[i] - mb) * (b[i] - mb);
+  }
+  return sab / sqrt(saa * sbb);
+}
+
+/* box-downsample a single-channel or strided image by an integer factor f */
+static float *box_down(const float *in, int w, int h, int stride, int f)
+{
+  const int ow = w / f, oh = h / f;
+  float *out = malloc(sizeof(float) * stride * ow * oh);
+  for(int y = 0; y < oh; y++)
+    for(int x = 0; x < ow; x++)
+      for(int c = 0; c < stride; c++)
+      {
+        double s = 0.0;
+        for(int j = 0; j < f; j++)
+          for(int i = 0; i < f; i++) s += in[stride * ((size_t)(y * f + j) * w + x * f + i) + c];
+        out[stride * ((size_t)y * ow + x) + c] = (float)(s / (f * f));
+      }
+  return out;
+}
+
+static void test_stress_scale_consistency(void)
+{
+  const int w = 256, h = 256, stride = 4, f = 4;
+  float *img = make_texture(w, h, stride);
+  c2g_stress_params_t p = stress_defaults(40.0f, stride);
+  p.iterations = 30; /* reduce sampling noise so the comparison measures the scale handling */
+  float *full = malloc(sizeof(float) * w * h);
+  c2g_stress(img, full, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p);
+  float *full_small = box_down(full, w, h, 1, f);
+  float *img_small = box_down(img, w, h, stride, f);
+  float *small = malloc(sizeof(float) * (w / f) * (h / f));
+  c2g_stress(img_small, small, (c2g_roi_t){ w / f, h / f, 0.0f, 0.0f, 1.0f / f }, &p);
+  const double c = corr(full_small, small, (size_t)(w / f) * (h / f));
+  CHECK(c > 0.98);
+  /* using the full-res radius in the small image (the zoom bug) must be clearly worse */
+  float *wrong = malloc(sizeof(float) * (w / f) * (h / f));
+  c2g_stress(img_small, wrong, (c2g_roi_t){ w / f, h / f, 0.0f, 0.0f, 1.0f }, &p);
+  CHECK(corr(full_small, wrong, (size_t)(w / f) * (h / f)) < c - 0.01);
+  printf("  scale corr %.4f\n", c);
+  free(wrong); free(small); free(img_small); free(full_small); free(full); free(img);
+}
+
+static void test_stress_uniform(void)
+{
+  const int w = 50, h = 40, stride = 3;
+  float *img = malloc(sizeof(float) * stride * w * h);
+  for(int k = 0; k < w * h; k++) { img[3 * k] = 0.6f; img[3 * k + 1] = 0.3f; img[3 * k + 2] = 0.1f; }
+  float *g = malloc(sizeof(float) * w * h);
+  for(int es = 0; es < 2; es++)
+  {
+    c2g_stress_params_t p = stress_defaults(30.0f, stride);
+    p.enhance_shadows = es;
+    p.encoding = 0;
+    c2g_stress(img, g, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p);
+    float mn = g[0], mx = g[0];
+    for(int k = 0; k < w * h; k++) { mn = fminf(mn, g[k]); mx = fmaxf(mx, g[k]); }
+    CHECK(mn == mx);
+    /* GEGL: range 0 -> max envelope = pixel -> 1 (or 0.5 with enhance shadows) */
+    CHECK_NEAR(mx, es ? 0.5 : 1.0, 1e-6);
+  }
+  free(g);
+  free(img);
+}
+
+static void test_stress_gray_ramp(void)
+{
+  const int w = 256, h = 32, stride = 3;
+  float *img = make_gray_ramp(w, h, stride);
+  c2g_stress_params_t p = stress_defaults(300.0f, stride);
+  float *g = malloc(sizeof(float) * w * h);
+  c2g_stress(img, g, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p);
+  /* STRESS remaps tones (local retinex), so not identity; but the column means
+   * follow the ramp */
+  float col[256], in[256];
+  for(int x = 0; x < w; x++)
+  {
+    double s = 0.0;
+    for(int y = 0; y < h; y++) s += g[y * w + x];
+    col[x] = (float)(s / h);
+    in[x] = img[stride * x];
+  }
+  /* monotone up to sampling noise: Kendall tau of the column means vs the input */
+  long conc = 0, disc = 0;
+  for(int a = 0; a < w; a++)
+    for(int b = a + 1; b < w; b++)
+    {
+      const float s = (col[b] - col[a]) * (in[b] - in[a]);
+      conc += s > 0.0f;
+      disc += s < 0.0f;
+    }
+  const double tau = (double)(conc - disc) / (conc + disc);
+  CHECK(tau > 0.9);
+  for(int k = 0; k < w * h; k++) CHECK(g[k] >= 0.0f && g[k] <= 1.0f);
+  free(g);
+  free(img);
+}
+
+static void test_stress_enhance_and_deterministic(void)
+{
+  const int w = 96, h = 64, stride = 4;
+  float *img = make_texture(w, h, stride);
+  c2g_stress_params_t p = stress_defaults(25.0f, stride);
+  float *a = malloc(sizeof(float) * w * h), *b = malloc(sizeof(float) * w * h);
+  const c2g_roi_t roi = { w, h, 0.0f, 0.0f, 1.0f };
+  c2g_stress(img, a, roi, &p);
+  c2g_stress(img, b, roi, &p);
+  CHECK(memcmp(a, b, sizeof(float) * w * h) == 0);
+  p.enhance_shadows = 1;
+  c2g_stress(img, b, roi, &p);
+  double d = 0.0;
+  int inrange = 1;
+  for(int k = 0; k < w * h; k++)
+  {
+    d += fabs(a[k] - b[k]);
+    inrange &= b[k] >= 0.0f && b[k] <= 1.0f;
+  }
+  CHECK(d / (w * h) > 0.01);
+  CHECK(inrange);
+  free(a); free(b); free(img);
+}
+
 int main(void)
 {
   RUN(test_srgb_transfer);
@@ -429,6 +661,13 @@ int main(void)
   RUN(test_global_deterministic);
   RUN(test_poly_terms);
   RUN(test_poly_isoluminant_and_deterministic);
+  RUN(test_stress_defaults);
+  RUN(test_stress_sample_stateless);
+  RUN(test_stress_tiled_equals_whole);
+  RUN(test_stress_scale_consistency);
+  RUN(test_stress_uniform);
+  RUN(test_stress_gray_ramp);
+  RUN(test_stress_enhance_and_deterministic);
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -780,3 +780,219 @@ C2G_INLINE void c2g_poly_apply(const float *rgb, float *gray, const size_t npix,
     gray[k] = c2g_decode(enc, g);
   }
 }
+
+/* ------------------------------------------------------------------------ */
+/* STRESS: port of GEGL's gegl:c2g (operations/common/c2g.c, envelopes.h).  */
+/*                                                                          */
+/* The ported parts below are derived from GEGL, which is:                  */
+/*   GEGL is free software; you can redistribute it and/or modify it under  */
+/*   the terms of the GNU Lesser General Public License as published by the */
+/*   Free Software Foundation; either version 3 of the License, or (at your */
+/*   option) any later version.                                             */
+/*   Copyright 2007,2009,2018 Øyvind Kolås     <pippin@gimp.org>            */
+/*             2007           Ivar Farup       <ivarf@hig.no>               */
+/*             2007           Allesandro Rizzi <rizzi@dti.unimi.it>         */
+/*                                                                          */
+/* Kolås, Farup & Rizzi, "STRESS: A new spatial colour algorithm", 2009.    */
+/*                                                                          */
+/* Faithful to GEGL: per channel, `iterations` times take `samples` samples  */
+/* at golden-angle directions and radius u^2 * R, track min/max (including  */
+/* the pixel), average the relative brightness and range, build the min/max */
+/* envelopes and output |p| / (|p| + |p - max|), or with enhance_shadows     */
+/* |p - min| / (|p - min| + |p - max|). Samples outside the image are       */
+/* redrawn. GEGL works on linear "RGBA float" and writes the ratio as linear */
+/* Y: that is encoding = linear here.                                       */
+/*                                                                          */
+/* Changes: GEGL's shared, order-dependent counters into its angle/radius   */
+/* LUTs are replaced by a stateless hash of (full-image x, y, attempt): the  */
+/* angle index starts at hash(x, y) and steps by one per attempt (as GEGL's */
+/* counter does), the radius is u^2 R with u = hash(x, y, attempt). Results */
+/* therefore do not depend on tiling, thread order or zoom. R is given in   */
+/* full-resolution pixels and scaled to the buffer. Out-of-image redraws are */
+/* capped at 256 per sample (then the pixel itself is used); GEGL retries    */
+/* forever. Transparent-sample skipping is not ported (no alpha in the       */
+/* darktable pipe; the CLI ignores alpha).                                   */
+/* ------------------------------------------------------------------------ */
+
+#define C2G_STRESS_ANGLE_PRIME 95273
+#define C2G_STRESS_MAX_RETRIES 256
+
+/* buffer geometry: width x height pixels; (x0, y0) = full-image coordinates of
+ * the buffer's top-left corner; scale = buffer pixels per full-image pixel.
+ * x0 * scale and y0 * scale must be integers (true for darktable ROIs). */
+typedef struct c2g_roi_t
+{
+  int width, height;
+  float x0, y0;
+  float scale;
+} c2g_roi_t;
+
+typedef struct c2g_stress_params_t
+{
+  float radius;        /* full-resolution pixels (GEGL default 300) */
+  int samples;         /* per iteration (4) */
+  int iterations;      /* (10) */
+  int enhance_shadows; /* (0) */
+  int encoding;        /* 0 linear (as GEGL), 1 perceptual */
+  int stride;          /* floats per input pixel */
+  uint64_t seed;
+} c2g_stress_params_t;
+
+C2G_INLINE void c2g_stress_params_init(c2g_stress_params_t *p)
+{
+  memset(p, 0, sizeof(*p));
+  p->radius = 300.0f;
+  p->samples = 4;
+  p->iterations = 10;
+  p->enhance_shadows = 0;
+  p->encoding = 1;
+  p->stride = 3;
+  p->seed = 0x6332672d73747273ull; /* "c2g-strs" */
+}
+
+/* GEGL's angle LUT: golden-angle sequence */
+C2G_INLINE void c2g_stress_luts(float *lut_cos, float *lut_sin)
+{
+  const double golden = C2G_PI * (3.0 - sqrt(5.0));
+  for(int i = 0; i < C2G_STRESS_ANGLE_PRIME; i++)
+  {
+    const double a = fmod(i * golden, 2.0 * C2G_PI);
+    lut_cos[i] = (float)cos(a);
+    lut_sin[i] = (float)sin(a);
+  }
+}
+
+/* margin (buffer pixels) an input region needs around the output region */
+C2G_INLINE int c2g_stress_margin(const c2g_stress_params_t *p, const float scale)
+{
+  return (int)ceilf(p->radius * scale) + 1;
+}
+
+C2G_INLINE uint64_t c2g__stress_key(const int64_t X, const int64_t Y)
+{
+  return ((uint64_t)(uint32_t)X << 32) | (uint64_t)(uint32_t)Y;
+}
+
+C2G_INLINE uint32_t c2g__stress_k0(const uint64_t seed, const uint64_t key)
+{
+  return (uint32_t)(c2g_hash4(seed, key, 0, 0) % C2G_STRESS_ANGLE_PRIME);
+}
+
+/* offset of sampling attempt `attempt` of full-image pixel (X, Y), for radius R
+ * in whatever unit R is given */
+C2G_INLINE void c2g__stress_offset_k0(const uint64_t seed, const uint64_t key, const uint32_t k0,
+                                      const uint32_t attempt, const float radius, const float *lut_cos,
+                                      const float *lut_sin, float o[2])
+{
+  const uint32_t idx = (uint32_t)((k0 + (uint64_t)attempt) % C2G_STRESS_ANGLE_PRIME);
+  const float u = c2g_hash_to_unit(c2g_hash4(seed, key, 1, attempt));
+  const float rm = u * u * radius;
+  o[0] = rm * lut_cos[idx];
+  o[1] = rm * lut_sin[idx];
+}
+
+C2G_INLINE void c2g_stress_offset(const uint64_t seed, const int64_t X, const int64_t Y, const uint32_t attempt,
+                                  const float radius, const float *lut_cos, const float *lut_sin, float o[2])
+{
+  const uint64_t key = c2g__stress_key(X, Y);
+  c2g__stress_offset_k0(seed, key, c2g__stress_k0(seed, key), attempt, radius, lut_cos, lut_sin, o);
+}
+
+/* gray (linear, one float per pixel) from a strided RGB buffer */
+C2G_INLINE void c2g_stress(const float *rgb, float *gray, const c2g_roi_t roi, const c2g_stress_params_t *p)
+{
+  const int W = roi.width, H = roi.height;
+  const int stride = p->stride > 0 ? p->stride : 3;
+  const float scale = roi.scale > 0.0f ? roi.scale : 1.0f;
+  const float *src = rgb;
+  int ss = stride;
+  float *encbuf = NULL;
+  if(p->encoding)
+  {
+    encbuf = (float *)malloc(sizeof(float) * 3 * (size_t)W * H);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(size_t k = 0; k < (size_t)W * H; k++)
+      for(int c = 0; c < 3; c++) encbuf[3 * k + c] = c2g_srgb_oetf(rgb[k * stride + c]);
+    src = encbuf;
+    ss = 3;
+  }
+  float *lut_cos = (float *)malloc(sizeof(float) * C2G_STRESS_ANGLE_PRIME);
+  float *lut_sin = (float *)malloc(sizeof(float) * C2G_STRESS_ANGLE_PRIME);
+  c2g_stress_luts(lut_cos, lut_sin);
+
+  const float radius_px = p->radius * scale;
+  const long ox = lrintf(roi.x0 * scale), oy = lrintf(roi.y0 * scale);
+  const int samples = p->samples, iterations = p->iterations, enhance = p->enhance_shadows;
+  const uint64_t seed = p->seed;
+  const int enc = p->encoding;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4)
+#endif
+  for(int j = 0; j < H; j++)
+  {
+    const int64_t Y = (int64_t)floorf(roi.y0 + (j + 0.5f) / scale);
+    const float gy = (float)(oy + j);
+    for(int i = 0; i < W; i++)
+    {
+      const int64_t X = (int64_t)floorf(roi.x0 + (i + 0.5f) / scale);
+      const float gx = (float)(ox + i);
+      const uint64_t key = c2g__stress_key(X, Y);
+      const uint32_t k0 = c2g__stress_k0(seed, key);
+      const float *pixel = src + ((size_t)j * W + i) * ss;
+      float rb_sum[3] = { 0.0f, 0.0f, 0.0f }, range_sum[3] = { 0.0f, 0.0f, 0.0f };
+      uint32_t attempt = 0;
+      for(int it = 0; it < iterations; it++)
+      {
+        float mn[3], mx[3];
+        for(int c = 0; c < 3; c++) mn[c] = mx[c] = pixel[c];
+        for(int s = 0; s < samples; s++)
+        {
+          const float *smp = pixel;
+          for(int retry = 0; retry < C2G_STRESS_MAX_RETRIES; retry++)
+          {
+            float o[2];
+            c2g__stress_offset_k0(seed, key, k0, attempt++, radius_px, lut_cos, lut_sin, o);
+            const long sx = (long)floorf(gx + o[0]) - ox, sy = (long)floorf(gy + o[1]) - oy;
+            if(sx >= 0 && sx < W && sy >= 0 && sy < H)
+            {
+              smp = src + ((size_t)sy * W + sx) * ss;
+              break;
+            }
+          }
+          for(int c = 0; c < 3; c++)
+          {
+            mn[c] = fminf(mn[c], smp[c]);
+            mx[c] = fmaxf(mx[c], smp[c]);
+          }
+        }
+        for(int c = 0; c < 3; c++)
+        {
+          const float range = mx[c] - mn[c];
+          rb_sum[c] += range > 0.0f ? (pixel[c] - mn[c]) / range : 0.5f;
+          range_sum[c] += range;
+        }
+      }
+      float nom = 0.0f, den = 0.0f;
+      for(int c = 0; c < 3; c++)
+      {
+        const float rb = rb_sum[c] / iterations, range = range_sum[c] / iterations;
+        const float max_env = pixel[c] + (1.0f - rb) * range;
+        const float min_env = pixel[c] - rb * range;
+        const float a = enhance ? pixel[c] - min_env : pixel[c];
+        nom += a * a;
+        den += (pixel[c] - max_env) * (pixel[c] - max_env);
+      }
+      nom = sqrtf(nom);
+      den = sqrtf(den);
+      const float sum = nom + den;
+      const float ratio = sum > 0.0f ? nom / sum : 0.5f;
+      gray[(size_t)j * W + i] = c2g_decode(enc, ratio);
+    }
+  }
+  free(lut_sin);
+  free(lut_cos);
+  free(encbuf);
+}

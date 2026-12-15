@@ -124,7 +124,7 @@ static double now_ms(void)
 static void usage(void)
 {
   fprintf(stderr,
-          "usage: c2g_cli --method none|luminance|global|gcs|poly [options] in.tif out.tif\n"
+          "usage: c2g_cli --method none|luminance|global|gcs|poly|stress [options] in.tif out.tif\n"
           "  global (= rtcpd): Lu/Xu/Jia real-time bimodal energy; gcs: GcsDecolor2\n"
           "  poly: 9-term polynomial model as in OpenCV cv::decolor (min-max normalised)\n"
           "  --strength S         blend luminance (0) -> method (1), default 1\n"
@@ -132,6 +132,10 @@ static void usage(void)
           "  --input-transfer T   auto|linear|srgb (auto: float=linear, int=srgb)\n"
           "  --pair-threshold T   drop estimation pairs with RGB distance < T\n"
           "                       (default 0 for global, 0.07 for gcs)\n"
+          "  --scale S            input is the full image downscaled by S (radius/sigma scale)\n"
+          "  --origin X0,Y0       full-image coordinates of the input's top-left pixel\n"
+          "  stress: --radius R (300, full-res px) --samples N (4) --iterations N (10)\n"
+          "          --enhance-shadows; GEGL works on linear data: use --encoding linear\n"
           "  --out16              write 16-bit sRGB-encoded instead of float linear\n"
           "  --time               print time_ms=<processing time>\n");
 }
@@ -143,6 +147,9 @@ int main(int argc, char **argv)
   int encoding = 1, out16 = 0, show_time = 0;
   transfer_t xfer = XFER_AUTO;
   float pair_threshold = -1.0f; /* < 0: variant default */
+  float scale = 1.0f, x0 = 0.0f, y0 = 0.0f;
+  c2g_stress_params_t sp;
+  c2g_stress_params_init(&sp);
 
   for(int i = 1; i < argc; i++)
   {
@@ -163,6 +170,16 @@ int main(int argc, char **argv)
       xfer = !strcmp(v, "linear") ? XFER_LINEAR : !strcmp(v, "srgb") ? XFER_SRGB : XFER_AUTO;
     }
     else if(!strcmp(a, "--pair-threshold")) pair_threshold = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--scale")) scale = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--origin"))
+    {
+      const char *v = NEXT();
+      if(sscanf(v, "%f,%f", &x0, &y0) != 2) die("--origin expects x0,y0", v);
+    }
+    else if(!strcmp(a, "--radius")) sp.radius = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--samples")) sp.samples = atoi(NEXT());
+    else if(!strcmp(a, "--iterations")) sp.iterations = atoi(NEXT());
+    else if(!strcmp(a, "--enhance-shadows")) sp.enhance_shadows = 1;
     else if(!strcmp(a, "--out16")) out16 = 1;
     else if(!strcmp(a, "--time")) show_time = 1;
     else if(!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
@@ -218,6 +235,14 @@ int main(int argc, char **argv)
     printf("poly_weights=");
     for(int t = 0; t < C2G_POLY_NTERMS; t++) printf("%s%.6g", t ? "," : "", pp.weights[t]);
     printf(" iterations=%d\n", pp.iterations);
+  }
+  else if(!strcmp(method, "stress"))
+  {
+    sp.encoding = encoding;
+    sp.stride = 3;
+    const c2g_roi_t roi = { img.width, img.height, x0, y0, scale };
+    c2g_stress(img.rgb, gray, roi, &sp);
+    c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
   }
   else
     die("unknown method", method);

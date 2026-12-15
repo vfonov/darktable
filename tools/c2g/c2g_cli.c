@@ -121,6 +121,12 @@ static double now_ms(void)
   return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
 }
 
+/* darktable's linear Rec.2020 working profile: Rec.2020 primaries, D65 white,
+ * Bradford-adapted to the D50 PCS (as LittleCMS builds it) */
+static const float rec2020_to_xyz_d50[3][3] = { { 0.6734241f, 0.1656411f, 0.1251286f },
+                                                { 0.2790177f, 0.6753402f, 0.0456377f },
+                                                { -0.0019300f, 0.0299784f, 0.7973330f } };
+
 static void usage(void)
 {
   fprintf(stderr,
@@ -130,6 +136,8 @@ static void usage(void)
           "  --strength S         blend luminance (0) -> method (1), default 1\n"
           "  --encoding E         linear|perceptual, default perceptual\n"
           "  --input-transfer T   auto|linear|srgb (auto: float=linear, int=srgb)\n"
+          "  --rgb-space S        srgb|rec2020: primaries of the input (rec2020 = darktable's\n"
+          "                       linear Rec.2020 working profile, D50 PCS), default srgb\n"
           "  --pair-threshold T   drop estimation pairs with RGB distance < T\n"
           "                       (default 0 for global, 0.07 for gcs)\n"
           "  --scale S            input is the full image downscaled by S (radius/sigma scale)\n"
@@ -153,6 +161,7 @@ int main(int argc, char **argv)
   transfer_t xfer = XFER_AUTO;
   float pair_threshold = -1.0f; /* < 0: variant default */
   float scale = 1.0f, x0 = 0.0f, y0 = 0.0f;
+  const float(*M)[3] = c2g_srgb_to_xyz_d65;
   c2g_stress_params_t sp;
   c2g_stress_params_init(&sp);
   c2g_gradient_params_t gp;
@@ -175,6 +184,13 @@ int main(int argc, char **argv)
     {
       const char *v = NEXT();
       xfer = !strcmp(v, "linear") ? XFER_LINEAR : !strcmp(v, "srgb") ? XFER_SRGB : XFER_AUTO;
+    }
+    else if(!strcmp(a, "--rgb-space"))
+    {
+      const char *v = NEXT();
+      if(!strcmp(v, "srgb")) M = c2g_srgb_to_xyz_d65;
+      else if(!strcmp(v, "rec2020")) M = rec2020_to_xyz_d50;
+      else die("unknown rgb space", v);
     }
     else if(!strcmp(a, "--pair-threshold")) pair_threshold = strtof(NEXT(), NULL);
     else if(!strcmp(a, "--scale")) scale = strtof(NEXT(), NULL);
@@ -246,7 +262,8 @@ int main(int argc, char **argv)
   if(read_tiff(in_path, xfer, &img)) die("cannot read TIFF", in_path);
   const size_t npix = (size_t)img.width * img.height;
   c2g_colorspace_t cs;
-  c2g_colorspace_init(&cs, c2g_srgb_to_xyz_d65);
+  c2g_colorspace_init(&cs, M);
+  c2g_colorspace_init(&gp.cs, M);
 
   float *Y = malloc(sizeof(float) * npix);
   float *gray = malloc(sizeof(float) * npix);
@@ -266,7 +283,7 @@ int main(int argc, char **argv)
   {
     c2g_global_params_t gp;
     c2g_global_params_init(&gp, !strcmp(method, "gcs") ? C2G_VARIANT_GCS : C2G_VARIANT_RTCPD, encoding,
-                           c2g_srgb_to_xyz_d65);
+                           M);
     gp.stride = 3;
     if(pair_threshold >= 0.0f) gp.pair_threshold = pair_threshold;
     c2g_global_estimate(img.rgb, img.width, img.height, &gp);
@@ -278,7 +295,7 @@ int main(int argc, char **argv)
   else if(!strcmp(method, "poly"))
   {
     c2g_poly_params_t pp;
-    c2g_poly_params_init(&pp, encoding, c2g_srgb_to_xyz_d65);
+    c2g_poly_params_init(&pp, encoding, M);
     pp.stride = 3;
     c2g_poly_estimate(img.rgb, img.width, img.height, &pp);
     c2g_poly_apply(img.rgb, gray, npix, &pp, 1);

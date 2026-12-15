@@ -91,3 +91,16 @@ class TestCliLuminance(CliTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCliRgbSpace(CliTestCase):
+    def test_rec2020_luminance_uses_d50_row(self):
+        lin = read(self.files["hue_sweep"]["lin"])
+        out, _ = self.run_method("hue_sweep", "luminance", "--rgb-space", "rec2020")
+        row = np.array([0.2790177, 0.6753402, 0.0456377])
+        self.assertLess(np.abs(out[..., 0] - lin @ row).max(), 1e-5)
+
+    def test_unknown_space_fails(self):
+        p = run_cli("--method", "luminance", "--rgb-space", "nope", self.files["smooth"]["lin"],
+                    self.out("x.tif"), check=False)
+        self.assertNotEqual(p.returncode, 0)

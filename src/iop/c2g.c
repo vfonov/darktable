@@ -1,0 +1,537 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+/* c2g: colour-to-gray conversion with three methods for comparison:
+ *  - STRESS (Kolås, Farup, Rizzi 2011), a port of gegl:c2g
+ *  - global linear mixing: Lu, Xu, Jia 2012 (rtcpd) or GcsDecolor2
+ *  - gradient domain: Farup, Pedersen, Alsam 2018
+ * The algorithms live in c2g_core.h, shared with tools/c2g/c2g_cli.
+ * Output: gray in R, G and B, alpha untouched. strength blends the
+ * luminance Y of the working profile (0) with the method's result (1). */
+
+#include "bauhaus/bauhaus.h"
+#include "common/imagebuf.h"
+#include "common/iop_profile.h"
+#include "common/math.h"
+#include "control/control.h"
+#include "develop/imageop.h"
+#include "develop/imageop_gui.h"
+#include "develop/tiling.h"
+#include "gui/accelerators.h"
+#include "gui/gtk.h"
+#include "iop/iop_api.h"
+
+#include "iop/c2g_core.h"
+
+#include <gtk/gtk.h>
+#include <stdlib.h>
+#include <string.h>
+
+DT_MODULE_INTROSPECTION(1, dt_iop_c2g_params_t)
+
+typedef enum dt_iop_c2g_method_t
+{
+  C2G_STRESS = 0,       // $DESCRIPTION: "STRESS (local)"
+  C2G_GLOBAL_RTCPD = 1, // $DESCRIPTION: "global (Lu/Xu/Jia)"
+  C2G_GLOBAL_GCS = 2,   // $DESCRIPTION: "global (GcsDecolor)"
+  C2G_GRADIENT = 3,     // $DESCRIPTION: "gradient (Farup)"
+} dt_iop_c2g_method_t;
+
+typedef enum dt_iop_c2g_encoding_t
+{
+  DT_C2G_ENCODING_LINEAR = 0,     // $DESCRIPTION: "linear"
+  DT_C2G_ENCODING_PERCEPTUAL = 1, // $DESCRIPTION: "perceptual"
+} dt_iop_c2g_encoding_t;
+
+typedef enum dt_iop_c2g_metric_t
+{
+  DT_C2G_METRIC_LAB = 0,   // $DESCRIPTION: "CIELAB"
+  DT_C2G_METRIC_DIN99 = 1, // $DESCRIPTION: "DIN99"
+} dt_iop_c2g_metric_t;
+
+typedef enum dt_iop_c2g_magnitude_t
+{
+  DT_C2G_MAGNITUDE_LAMBDA1 = 0, // $DESCRIPTION: "sqrt(λ+)"
+  DT_C2G_MAGNITUDE_DIFF = 1,    // $DESCRIPTION: "sqrt(λ+ - λ-)"
+} dt_iop_c2g_magnitude_t;
+
+typedef enum dt_iop_c2g_diffusion_t
+{
+  DT_C2G_DIFFUSION_ANISOTROPIC = 0, // $DESCRIPTION: "anisotropic"
+  DT_C2G_DIFFUSION_ISOTROPIC = 1,   // $DESCRIPTION: "isotropic"
+} dt_iop_c2g_diffusion_t;
+
+/* Packed: every field is 4 bytes, no padding. tools/c2g/xmp.py writes this
+ * layout into XMP history entries; keep both in the same order. */
+typedef struct dt_iop_c2g_params_t
+{
+  dt_iop_c2g_method_t method;     // $DEFAULT: C2G_GLOBAL_RTCPD $DESCRIPTION: "method"
+  float strength;                 // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 1.0 $DESCRIPTION: "strength"
+  dt_iop_c2g_encoding_t encoding; // $DEFAULT: DT_C2G_ENCODING_PERCEPTUAL $DESCRIPTION: "encoding"
+  float radius;                   // $MIN: 2.0 $MAX: 3000.0 $DEFAULT: 300.0 $DESCRIPTION: "radius"
+  int samples;                    // $MIN: 1 $MAX: 20 $DEFAULT: 4 $DESCRIPTION: "samples"
+  int iterations;                 // $MIN: 1 $MAX: 50 $DEFAULT: 10 $DESCRIPTION: "iterations"
+  gboolean enhance_shadows;       // $DEFAULT: FALSE $DESCRIPTION: "enhance shadows"
+  float weights[3];               // $MIN: -1.0 $MAX: 2.0 $DEFAULT: 0.333333 $DESCRIPTION: "weight"
+  float grad_strength;            // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "gradient strength"
+  float grad_sigma;               // $MIN: 0.0 $MAX: 20.0 $DEFAULT: 2.0 $DESCRIPTION: "smoothing"
+  int grad_iterations;            // $MIN: 1 $MAX: 20 $DEFAULT: 4 $DESCRIPTION: "time steps"
+  float grad_radius;              // $MIN: 0.0 $MAX: 2000.0 $DEFAULT: 100.0 $DESCRIPTION: "diffusion radius"
+  dt_iop_c2g_metric_t grad_metric;       // $DEFAULT: DT_C2G_METRIC_DIN99 $DESCRIPTION: "color metric"
+  dt_iop_c2g_magnitude_t grad_magnitude; // $DEFAULT: DT_C2G_MAGNITUDE_LAMBDA1 $DESCRIPTION: "gradient magnitude"
+  dt_iop_c2g_diffusion_t grad_diffusion; // $DEFAULT: DT_C2G_DIFFUSION_ANISOTROPIC $DESCRIPTION: "diffusion"
+} dt_iop_c2g_params_t;
+
+typedef dt_iop_c2g_params_t dt_iop_c2g_data_t;
+
+typedef enum dt_iop_c2g_estimate_state_t
+{
+  C2G_ESTIMATE_IDLE = 0,
+  C2G_ESTIMATE_REQUESTED = 1, // button pressed, wait for the preview pipe
+  C2G_ESTIMATE_DONE = 2,      // preview pipe has written est_weights
+  C2G_ESTIMATE_RUNNING = -1,
+} dt_iop_c2g_estimate_state_t;
+
+typedef struct dt_iop_c2g_gui_data_t
+{
+  GtkWidget *method, *encoding;
+  GtkWidget *box_stress, *box_global, *box_gradient;
+  GtkWidget *weights[3];
+  GtkWidget *estimate;
+  dt_iop_c2g_estimate_state_t estimate_state; // under gui lock
+  float est_weights[3];                       // under gui lock
+} dt_iop_c2g_gui_data_t;
+
+const char *name()
+{
+  return _("color to gray");
+}
+
+const char *aliases()
+{
+  return _("c2g|decolorize|black and white|grayscale|monochrome");
+}
+
+const char **description(dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self,
+                                _("convert color to gray while keeping color contrast\n"
+                                  "STRESS, global mixing (Lu/Xu/Jia, GcsDecolor) or\n"
+                                  "gradient-domain diffusion (Farup 2018)"),
+                                _("creative"), _("linear, RGB, scene-referred"),
+                                _("non-linear, RGB"), _("linear, RGB, gray"));
+}
+
+int default_group()
+{
+  return IOP_GROUP_COLOR | IOP_GROUP_EFFECTS;
+}
+
+int flags()
+{
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
+}
+
+dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
+                                            dt_dev_pixelpipe_t *pipe,
+                                            dt_dev_pixelpipe_iop_t *piece)
+{
+  return IOP_CS_RGB;
+}
+
+static inline gboolean _is_global(const dt_iop_c2g_method_t m)
+{
+  return m == C2G_GLOBAL_RTCPD || m == C2G_GLOBAL_GCS;
+}
+
+/* buffer pixels per full-resolution pixel of the module input */
+static inline float _buffer_scale(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi)
+{
+  return roi->scale / piece->iscale;
+}
+
+static void _work_matrix(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, float m[3][3])
+{
+  const dt_iop_order_iccprofile_info_t *const wp = dt_ioppr_get_pipe_current_profile_info(self, pipe);
+  if(wp)
+  {
+    for(int i = 0; i < 3; i++)
+      for(int j = 0; j < 3; j++) m[i][j] = wp->matrix_in[i][j];
+  }
+  else
+    memcpy(m, c2g_srgb_to_xyz_d65, sizeof(float) * 9);
+}
+
+static int _stress_margin(const dt_iop_c2g_data_t *d, const float scale)
+{
+  c2g_stress_params_t sp;
+  c2g_stress_params_init(&sp);
+  sp.radius = d->radius;
+  return c2g_stress_margin(&sp, scale);
+}
+
+void commit_params(dt_iop_module_t *self,
+                   dt_iop_params_t *p1,
+                   dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece)
+{
+  memcpy(piece->data, p1, sizeof(dt_iop_c2g_params_t));
+  const dt_iop_c2g_data_t *d = piece->data;
+  // the gradient solver needs the whole image: it cannot be tiled
+  if(d->method == C2G_GRADIENT) piece->process_tiling_ready = FALSE;
+}
+
+void modify_roi_in(dt_iop_module_t *self,
+                   dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *const roi_out,
+                   dt_iop_roi_t *roi_in)
+{
+  *roi_in = *roi_out;
+  const dt_iop_c2g_data_t *d = piece->data;
+  if(_is_global(d->method)) return;
+
+  const float scwidth = piece->buf_in.width * roi_in->scale;
+  const float scheight = piece->buf_in.height * roi_in->scale;
+  const int fw = MAX(1, (int)(scwidth + 0.5f));
+  const int fh = MAX(1, (int)(scheight + 0.5f));
+
+  if(d->method == C2G_GRADIENT)
+  {
+    roi_in->x = 0;
+    roi_in->y = 0;
+    roi_in->width = fw;
+    roi_in->height = fh;
+    return;
+  }
+
+  // STRESS: samples reach radius * scale buffer pixels
+  const int m = _stress_margin(d, _buffer_scale(piece, roi_in));
+  const int x0 = MAX(roi_out->x - m, 0);
+  const int y0 = MAX(roi_out->y - m, 0);
+  const int x1 = MIN(roi_out->x + roi_out->width + m, fw);
+  const int y1 = MIN(roi_out->y + roi_out->height + m, fh);
+  roi_in->x = x0;
+  roi_in->y = y0;
+  roi_in->width = MAX(1, x1 - x0);
+  roi_in->height = MAX(1, y1 - y0);
+}
+
+void tiling_callback(dt_iop_module_t *self,
+                     dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in,
+                     const dt_iop_roi_t *roi_out,
+                     dt_develop_tiling_t *tiling)
+{
+  const dt_iop_c2g_data_t *d = piece->data;
+  // in + out (4 floats each) + gray and Y (1 float each)
+  tiling->factor = 2.5f;
+  tiling->factor_cl = 2.5f;
+  tiling->maxbuf = 1.0f;
+  tiling->maxbuf_cl = 1.0f;
+  tiling->overhead = 0;
+  tiling->overlap = 0;
+  tiling->align = 1;
+  if(d->method == C2G_STRESS)
+  {
+    // encoded copy (3 floats) and the golden-angle tables
+    tiling->factor += 0.75f;
+    tiling->overhead = 2 * C2G_STRESS_ANGLE_PRIME * sizeof(float);
+    tiling->overlap = _stress_margin(d, _buffer_scale(piece, roi_in));
+  }
+  else if(d->method == C2G_GRADIENT)
+  {
+    // about 30 floats per pixel at the peak (fields, solver, multigrid);
+    // not tiled, see commit_params
+    tiling->factor = 7.5f;
+    tiling->factor_cl = 7.5f;
+  }
+}
+
+static void _estimate_on_preview(dt_iop_module_t *self,
+                                 dt_dev_pixelpipe_iop_t *piece,
+                                 const float *in,
+                                 const dt_iop_roi_t *roi_in,
+                                 const float m[3][3])
+{
+  dt_iop_c2g_gui_data_t *g = self->gui_data;
+  const dt_iop_c2g_data_t *d = piece->data;
+  if(!g || !dt_pipe_is_preview(piece->pipe) || !_is_global(d->method)) return;
+
+  dt_iop_gui_enter_critical_section(self);
+  const gboolean run = g->estimate_state == C2G_ESTIMATE_REQUESTED && !DT_IN_GUI_UPDATE();
+  if(run) g->estimate_state = C2G_ESTIMATE_RUNNING;
+  dt_iop_gui_leave_critical_section(self);
+  if(!run) return;
+
+  // the preview pipe holds the whole image, downscaled
+  c2g_global_params_t gp;
+  c2g_global_params_init(&gp, d->method == C2G_GLOBAL_GCS ? C2G_VARIANT_GCS : C2G_VARIANT_RTCPD,
+                         d->encoding, m);
+  gp.stride = 4;
+  c2g_global_estimate(in, roi_in->width, roi_in->height, &gp);
+
+  dt_iop_gui_enter_critical_section(self);
+  for(int c = 0; c < 3; c++) g->est_weights[c] = gp.weights[c];
+  g->estimate_state = C2G_ESTIMATE_DONE;
+  dt_iop_gui_leave_critical_section(self);
+}
+
+void process(dt_iop_module_t *self,
+             dt_dev_pixelpipe_iop_t *piece,
+             const void *const ivoid,
+             void *const ovoid,
+             const dt_iop_roi_t *const roi_in,
+             const dt_iop_roi_t *const roi_out)
+{
+  if(!dt_iop_have_required_input_format(4, self, piece->colors, ivoid, ovoid, roi_in, roi_out))
+    return;
+
+  const dt_iop_c2g_data_t *d = piece->data;
+  const float *const in = (const float *)ivoid;
+  float *const out = (float *)ovoid;
+  const int wi = roi_in->width, hi = roi_in->height;
+  const size_t nin = (size_t)wi * hi;
+
+  float m[3][3];
+  _work_matrix(self, piece->pipe, m);
+  c2g_colorspace_t cs;
+  c2g_colorspace_init(&cs, m);
+
+  _estimate_on_preview(self, piece, in, roi_in, m);
+
+  float *const gray = dt_alloc_align_float(nin);
+  float *const Y = dt_alloc_align_float(nin);
+  if(!gray || !Y)
+  {
+    dt_free_align(gray);
+    dt_free_align(Y);
+    dt_iop_copy_image_roi(out, in, 4, roi_in, roi_out);
+    dt_control_log(_("color to gray: out of memory"));
+    return;
+  }
+
+  const float scale = _buffer_scale(piece, roi_in);
+  const c2g_roi_t roi = { wi, hi, roi_in->x / scale, roi_in->y / scale, scale };
+  c2g_luminance_buf(&cs, in, 4, nin, Y);
+
+  if(_is_global(d->method))
+  {
+    c2g_global_params_t gp;
+    c2g_global_params_init(&gp, d->method == C2G_GLOBAL_GCS ? C2G_VARIANT_GCS : C2G_VARIANT_RTCPD,
+                           d->encoding, m);
+    gp.stride = 4;
+    for(int c = 0; c < 3; c++) gp.weights[c] = d->weights[c];
+    c2g_global_apply(in, gray, nin, &gp);
+  }
+  else if(d->method == C2G_STRESS)
+  {
+    c2g_stress_params_t sp;
+    c2g_stress_params_init(&sp);
+    sp.radius = d->radius;
+    sp.samples = d->samples;
+    sp.iterations = d->iterations;
+    sp.enhance_shadows = d->enhance_shadows ? 1 : 0;
+    sp.encoding = d->encoding;
+    sp.stride = 4;
+    c2g_stress(in, gray, roi, &sp);
+  }
+  else
+  {
+    c2g_gradient_params_t gp;
+    c2g_gradient_params_init(&gp, m);
+    gp.strength = d->grad_strength;
+    gp.sigma = d->grad_sigma;
+    gp.steps = d->grad_iterations;
+    gp.radius = d->grad_radius;
+    gp.metric = d->grad_metric == DT_C2G_METRIC_LAB ? C2G_METRIC_LAB : C2G_METRIC_DIN99;
+    gp.magnitude = d->grad_magnitude;
+    gp.diffusion = d->grad_diffusion;
+    gp.stride = 4;
+    if(c2g_gradient(in, gray, roi, &gp))
+    {
+      dt_control_log(_("color to gray: out of memory"));
+      memcpy(gray, Y, sizeof(float) * nin);
+    }
+    dt_print(DT_DEBUG_PERF, "[c2g] gradient %dx%d scale %.4f: %d PCG iterations, residual %.2e",
+             wi, hi, scale, gp.iterations, gp.residual);
+  }
+
+  // blend with Y, crop roi_out out of roi_in, keep alpha
+  const float strength = d->strength;
+  const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
+  const int wo = roi_out->width, ho = roi_out->height;
+  DT_OMP_FOR()
+  for(int j = 0; j < ho; j++)
+    for(int i = 0; i < wo; i++)
+    {
+      const size_t ki = (size_t)(j + dy) * wi + (i + dx);
+      const size_t ko = (size_t)j * wo + i;
+      const float v = Y[ki] + strength * (gray[ki] - Y[ki]);
+      out[4 * ko + 0] = out[4 * ko + 1] = out[4 * ko + 2] = v;
+      out[4 * ko + 3] = in[4 * ki + 3];
+    }
+
+  dt_free_align(gray);
+  dt_free_align(Y);
+}
+
+/* ---- GUI ---------------------------------------------------------------- */
+
+static void _estimate_clicked(GtkButton *button, dt_iop_module_t *self)
+{
+  DT_GUARD_GUI_UPDATE();
+  dt_iop_c2g_gui_data_t *g = self->gui_data;
+
+  dt_iop_request_focus(self);
+  if(!self->enabled)
+  {
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
+    dt_dev_add_history_item(darktable.develop, self, TRUE);
+  }
+
+  dt_iop_gui_enter_critical_section(self);
+  g->estimate_state = C2G_ESTIMATE_REQUESTED;
+  dt_iop_gui_leave_critical_section(self);
+
+  dt_dev_reprocess_preview(self->dev);
+}
+
+static void _preview_pipe_finished(gpointer instance, dt_iop_module_t *self)
+{
+  dt_iop_c2g_gui_data_t *g = self->gui_data;
+  dt_iop_c2g_params_t *p = self->params;
+  if(!g) return;
+
+  dt_iop_gui_enter_critical_section(self);
+  const gboolean done = g->estimate_state == C2G_ESTIMATE_DONE;
+  float w[3] = { 0.0f };
+  if(done)
+  {
+    memcpy(w, g->est_weights, sizeof(w));
+    g->estimate_state = C2G_ESTIMATE_IDLE;
+  }
+  dt_iop_gui_leave_critical_section(self);
+  if(!done) return;
+
+  memcpy(p->weights, w, sizeof(w));
+  DT_ENTER_GUI_UPDATE();
+  for(int c = 0; c < 3; c++) dt_bauhaus_slider_set(g->weights[c], p->weights[c]);
+  DT_LEAVE_GUI_UPDATE();
+  dt_dev_add_history_item(darktable.develop, self, TRUE);
+}
+
+void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
+{
+  const dt_iop_c2g_gui_data_t *g = self->gui_data;
+  const dt_iop_c2g_params_t *p = self->params;
+
+  if(!w || w == g->method)
+  {
+    gtk_widget_set_visible(g->box_stress, p->method == C2G_STRESS);
+    gtk_widget_set_visible(g->box_global, _is_global(p->method));
+    gtk_widget_set_visible(g->box_gradient, p->method == C2G_GRADIENT);
+    // the gradient method integrates L*: the RGB encoding does not apply
+    gtk_widget_set_sensitive(g->encoding, p->method != C2G_GRADIENT);
+  }
+}
+
+void gui_update(dt_iop_module_t *self)
+{
+  dt_iop_c2g_gui_data_t *g = self->gui_data;
+  dt_iop_gui_enter_critical_section(self);
+  g->estimate_state = C2G_ESTIMATE_IDLE;
+  dt_iop_gui_leave_critical_section(self);
+  gui_changed(self, NULL, NULL);
+}
+
+void gui_init(dt_iop_module_t *self)
+{
+  dt_iop_c2g_gui_data_t *g = IOP_GUI_ALLOC(c2g);
+  g->estimate_state = C2G_ESTIMATE_IDLE;
+
+  g->method = dt_bauhaus_combobox_from_params(self, "method");
+  gtk_widget_set_tooltip_text(g->method, _("conversion method"));
+
+  GtkWidget *slider = dt_bauhaus_slider_from_params(self, "strength");
+  dt_bauhaus_slider_set_format(slider, "%");
+  dt_bauhaus_slider_set_digits(slider, 0);
+  dt_bauhaus_slider_set_factor(slider, 100.0f);
+  gtk_widget_set_tooltip_text(slider, _("blend between the luminance of the working profile (0%)\n"
+                                        "and the result of the method (100%)"));
+
+  g->encoding = dt_bauhaus_combobox_from_params(self, "encoding");
+  gtk_widget_set_tooltip_text(g->encoding, _("mix RGB as linear values or after an sRGB-like transfer\n"
+                                             "function (the papers assume gamma-encoded data)"));
+
+  GtkWidget *main_box = self->widget;
+
+  // STRESS
+  g->box_stress = self->widget = dt_gui_vbox();
+  slider = dt_bauhaus_slider_from_params(self, "radius");
+  dt_bauhaus_slider_set_soft_range(slider, 10.0f, 1000.0f);
+  dt_bauhaus_slider_set_format(slider, " px");
+  gtk_widget_set_tooltip_text(slider, _("sampling radius in full-resolution pixels"));
+  dt_bauhaus_slider_from_params(self, "samples");
+  dt_bauhaus_slider_from_params(self, "iterations");
+  dt_bauhaus_toggle_from_params(self, "enhance_shadows");
+
+  // global
+  g->box_global = self->widget = dt_gui_vbox();
+  static const char *const wnames[3] = { "weights[0]", "weights[1]", "weights[2]" };
+  static const char *const wlabels[3] = { N_("red weight"), N_("green weight"), N_("blue weight") };
+  for(int c = 0; c < 3; c++)
+  {
+    g->weights[c] = dt_bauhaus_slider_from_params(self, wnames[c]);
+    dt_bauhaus_slider_set_soft_range(g->weights[c], 0.0f, 1.0f);
+    dt_bauhaus_slider_set_digits(g->weights[c], 3);
+    dt_bauhaus_widget_set_label(g->weights[c], NULL, wlabels[c]);
+  }
+  g->estimate = dt_action_button_new(NULL, N_("estimate from image"), _estimate_clicked, self,
+                                     _("estimate the weights on the whole image (preview)\n"
+                                       "and store them in the history"), 0, 0);
+  dt_gui_box_add(self->widget, g->estimate);
+
+  // gradient
+  g->box_gradient = self->widget = dt_gui_vbox();
+  slider = dt_bauhaus_slider_from_params(self, "grad_strength");
+  gtk_widget_set_tooltip_text(slider, _("0: plain L*, 1: gradient of the color metric"));
+  slider = dt_bauhaus_slider_from_params(self, "grad_sigma");
+  dt_bauhaus_slider_set_format(slider, " px");
+  gtk_widget_set_tooltip_text(slider, _("smoothing of the structure tensor, full-resolution pixels"));
+  slider = dt_bauhaus_slider_from_params(self, "grad_radius");
+  dt_bauhaus_slider_set_soft_range(slider, 0.0f, 500.0f);
+  dt_bauhaus_slider_set_format(slider, " px");
+  gtk_widget_set_tooltip_text(slider, _("diffusion length in full-resolution pixels\n"
+                                        "(total time radius²/2)"));
+  slider = dt_bauhaus_slider_from_params(self, "grad_iterations");
+  gtk_widget_set_tooltip_text(slider, _("implicit time steps over the diffusion time"));
+  dt_bauhaus_combobox_from_params(self, "grad_metric");
+  dt_bauhaus_combobox_from_params(self, "grad_magnitude");
+  dt_bauhaus_combobox_from_params(self, "grad_diffusion");
+
+  self->widget = main_box;
+  dt_gui_box_add(self->widget, g->box_stress, g->box_global, g->box_gradient);
+
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _preview_pipe_finished);
+}
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs: on; indent-mode c; remove-trailing-spaces: modified;
+// clang-format on

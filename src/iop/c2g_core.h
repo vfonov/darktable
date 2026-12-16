@@ -898,6 +898,27 @@ C2G_INLINE void c2g_stress_offset(const uint64_t seed, const int64_t X, const in
   c2g__stress_offset_k0(seed, key, c2g__stress_k0(seed, key), attempt, radius, lut_cos, lut_sin, o);
 }
 
+/* STRESS colour-to-gray step (GEGL c2g.c) for one pixel p (encoded) with
+ * per-channel envelopes: |p| / (|p| + |p - max|), or with enhance_shadows
+ * |p - min| / (|p - min| + |p - max|); decoded to linear. Shared by STRESS
+ * (sampled envelopes) and STRESS-AD (diffused envelopes). */
+C2G_INLINE float c2g__stress_gray(const float p[3], const float min_env[3], const float max_env[3],
+                                  const int enhance, const int enc)
+{
+  float nom = 0.0f, den = 0.0f;
+  for(int c = 0; c < 3; c++)
+  {
+    const float a = enhance ? p[c] - min_env[c] : p[c];
+    nom += a * a;
+    den += (p[c] - max_env[c]) * (p[c] - max_env[c]);
+  }
+  nom = sqrtf(nom);
+  den = sqrtf(den);
+  const float sum = nom + den;
+  const float ratio = sum > 0.0f ? nom / sum : 0.5f;
+  return c2g_decode(enc, ratio);
+}
+
 /* gray (linear, one float per pixel) from a strided RGB buffer */
 C2G_INLINE void c2g_stress(const float *rgb, float *gray, const c2g_roi_t roi, const c2g_stress_params_t *p)
 {
@@ -975,21 +996,14 @@ C2G_INLINE void c2g_stress(const float *rgb, float *gray, const c2g_roi_t roi, c
           range_sum[c] += range;
         }
       }
-      float nom = 0.0f, den = 0.0f;
+      float max_env[3], min_env[3];
       for(int c = 0; c < 3; c++)
       {
         const float rb = rb_sum[c] / iterations, range = range_sum[c] / iterations;
-        const float max_env = pixel[c] + (1.0f - rb) * range;
-        const float min_env = pixel[c] - rb * range;
-        const float a = enhance ? pixel[c] - min_env : pixel[c];
-        nom += a * a;
-        den += (pixel[c] - max_env) * (pixel[c] - max_env);
+        max_env[c] = pixel[c] + (1.0f - rb) * range;
+        min_env[c] = pixel[c] - rb * range;
       }
-      nom = sqrtf(nom);
-      den = sqrtf(den);
-      const float sum = nom + den;
-      const float ratio = sum > 0.0f ? nom / sum : 0.5f;
-      gray[(size_t)j * W + i] = c2g_decode(enc, ratio);
+      gray[(size_t)j * W + i] = c2g__stress_gray(pixel, min_env, max_env, enhance, enc);
     }
   }
   free(lut_sin);
@@ -1096,6 +1110,39 @@ C2G_INLINE float *c2g__gauss_weights(const float sigma, int *radius)
   for(int i = 0; i <= 2 * r; i++) k[i] = (float)(k[i] / ks);
   *radius = r;
   return k;
+}
+
+/* eigen-decomposition of the 2x2 structure tensor (s11 s12; s12 s22):
+ * l1 >= l2 >= 0 and the principal eigenvector (unaligned sign) */
+C2G_INLINE void c2g__tensor_eig(const float s11, const float s12, const float s22, float *l1, float *l2,
+                                float *e1x, float *e1y)
+{
+  const float disc = sqrtf((s11 - s22) * (s11 - s22) + 4.0f * s12 * s12);
+  *l1 = fmaxf(0.5f * (s11 + s22 + disc), 0.0f);
+  *l2 = fmaxf(0.5f * (s11 + s22 - disc), 0.0f);
+  const float th = 0.5f * atan2f(2.0f * s12, s11 - s22);
+  *e1x = cosf(th);
+  *e1y = sinf(th);
+}
+
+/* diffusion tensor D = E diag(d(l1), d(l2)) E^T, e2 = (-e1y, e1x); the
+ * eigenvalues are converted to per-full-resolution-pixel units by s2 =
+ * scale^2; iso gives D = I */
+C2G_INLINE void c2g__diffusion_tensor(const float l1, const float l2, const float e1x, const float e1y,
+                                      const float s2, const float kappa, const int dform, const int iso,
+                                      float *d11, float *d12, float *d22)
+{
+  if(iso)
+  {
+    *d11 = 1.0f;
+    *d12 = 0.0f;
+    *d22 = 1.0f;
+    return;
+  }
+  const float da = c2g_dfun(l1 * s2, kappa, dform), db = c2g_dfun(l2 * s2, kappa, dform);
+  *d11 = da * e1x * e1x + db * e1y * e1y;
+  *d12 = (da - db) * e1x * e1y;
+  *d22 = da * e1y * e1y + db * e1x * e1x;
 }
 
 /* separable Gaussian, clamp-to-edge; sigma <= 0.1 copies */
@@ -1677,11 +1724,8 @@ C2G_INLINE int c2g_gradient_fields(const float *rgb, const c2g_roi_t roi, const 
       }
       const float *ls = m + 3 * n;
       const float glx = mx ? ls[k + 1] - ls[k] : 0.0f, gly = my ? ls[k + w] - ls[k] : 0.0f;
-      const float disc = sqrtf((s11 - s22) * (s11 - s22) + 4.0f * s12 * s12);
-      const float l1 = fmaxf(0.5f * (s11 + s22 + disc), 0.0f);
-      const float l2 = fmaxf(0.5f * (s11 + s22 - disc), 0.0f);
-      const float th = 0.5f * atan2f(2.0f * s12, s11 - s22);
-      float e1x = cosf(th), e1y = sinf(th);
+      float l1, l2, e1x, e1y;
+      c2g__tensor_eig(s11, s12, s22, &l1, &l2, &e1x, &e1y);
       if(e1x * glx + e1y * gly < 0.0f)
       {
         e1x = -e1x;
@@ -1691,21 +1735,8 @@ C2G_INLINE int c2g_gradient_fields(const float *rgb, const c2g_roi_t roi, const 
       const float lx = mx ? f->c0[k + 1] - f->c0[k] : 0.0f, ly = my ? f->c0[k + w] - f->c0[k] : 0.0f;
       f->vx[k] = lx + strength * (e1x * mag - dlm[0]);
       f->vy[k] = ly + strength * (e1y * mag - dlm[1]);
-      if(iso)
-      {
-        f->d11[k] = 1.0f;
-        f->d12[k] = 0.0f;
-        f->d22[k] = 1.0f;
-      }
-      else
-      {
-        /* eigenvalues per full-resolution pixel so the edge stop ignores zoom */
-        const float da = c2g_dfun(l1 * s2, kappa, dform), db = c2g_dfun(l2 * s2, kappa, dform);
-        /* e2 = (-e1y, e1x) */
-        f->d11[k] = da * e1x * e1x + db * e1y * e1y;
-        f->d12[k] = (da - db) * e1x * e1y;
-        f->d22[k] = da * e1y * e1y + db * e1x * e1x;
-      }
+      /* eigenvalues per full-resolution pixel so the edge stop ignores zoom */
+      c2g__diffusion_tensor(l1, l2, e1x, e1y, s2, kappa, dform, iso, &f->d11[k], &f->d12[k], &f->d22[k]);
       if(debug)
       {
         f->lam1[k] = l1;

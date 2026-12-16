@@ -4,7 +4,7 @@
 Each method is exported at full size (default pipeline, c2g appended) once on
 the CPU (--disable-opencl) and once with the NVIDIA device. The "took X secs"
 of the "processed `c2g'" line is the module's own time; all methods,
-including the gradient, run on the GPU in the gpu case. A first warm-up export
+including the gradient and STRESS-AD, run on the GPU in the gpu case. A first warm-up export
 per device compiles the OpenCL kernels and is not counted.
 Writes out/validation/timings.txt.
 """
@@ -26,6 +26,7 @@ METHODS = {
     "stress": dict(method="stress"),
     "stress_enh": dict(method="stress", enhance_shadows=1),
     "gradient": dict(method="gradient"),
+    "stread": dict(method="stread"),
 }
 DEVICES = {
     "cpu": dict(opencl=False, conf=()),

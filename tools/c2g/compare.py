@@ -4,7 +4,7 @@
 For every input (the test raws and the synthetic images) this exports through
 darktable-cli (throwaway configdir) and writes, under out/compare/:
   <image>/<column>.png     full-size 8-bit sRGB results
-  <image>/sheet.png        contact sheet (3x3)
+  <image>/sheet.png        contact sheet (4 columns)
   index.html               all sheets, CCPR/CCFR/E-score and timings
 
 Columns:
@@ -13,6 +13,10 @@ Columns:
   monochrome   darktable's monochrome module, default parameters
   gegl         gegl:c2g on the exported colour image (radius scaled to it)
   stress       c2g STRESS (module defaults)
+  stread       c2g STRESS-AD (module defaults); exported with OpenCL on the
+               NVIDIA device (--stread-device), since its CPU path takes
+               about 12 minutes on a 33 MP raw; GPU and CPU outputs agree
+               within the itest_opencl tolerance
   cv2          cv2.decolor on the 8-bit sRGB colour export
   rtcpd, gcs   c2g global; weights estimated with c2g_cli on the colour
                export in darktable's working space (linear Rec.2020), which
@@ -54,6 +58,7 @@ COLUMNS = [
     ("monochrome", "darktable monochrome"),
     ("gegl", "GEGL c2g"),
     ("stress", "STRESS"),
+    ("stread", "STRESS-AD"),
     ("cv2", "cv2.decolor"),
     ("rtcpd", "global Lu/Xu/Jia"),
     ("gcs", "global GcsDecolor"),
@@ -69,12 +74,17 @@ def to_png(lin, path):
     Image.fromarray(np.round(enc * 255).astype(np.uint8)).save(path)
 
 
-def dt_export(src, entries, out, width, auto_presets):
+STREAD_DEVICE = {"opencl": True, "conf": ()}
+
+
+def dt_export(src, entries, out, width, auto_presets, device=None):
     x = os.path.splitext(out)[0] + ".xmp"
     with open(x, "w") as f:
         f.write(xmp.xmp(entries, auto_presets_applied=auto_presets))
     t0 = time.time()
-    img, log = dtcli.export(src, x, out, width=width, hq=True, debug=("perf",))
+    dev = device or {"opencl": False, "conf": ()}
+    img, log = dtcli.export(src, x, out, width=width, hq=True, debug=("perf",), opencl=dev["opencl"],
+                            extra_conf=dev["conf"])
     total = time.time() - t0
     # time of the module under test (the last history entry)
     op_re = re.compile(PERF_RE.format(re.escape(entries[-1][0])))
@@ -145,6 +155,9 @@ def process(name, src, outdir, width, is_raw, full_width):
     add("gegl", g, t, t)
     g, t, c = dt_export(src, [c2g_entry(method="stress")], os.path.join(outdir, "stress.tif"), w, auto)
     add("stress", g[..., 1], t, c)
+    g, t, c = dt_export(src, [c2g_entry(method="stread")], os.path.join(outdir, "stread.tif"), w, auto,
+                        STREAD_DEVICE)
+    add("stread", g[..., 1], t, c)
     g, t = cv2_decolor(color)
     add("cv2", g, t, t)
     weights = {}
@@ -178,10 +191,12 @@ def sheet(name, outdir, res, tile=420):
             d.text((4, 17), f"E {r['escore']:.3f}  CCPR {r['ccpr']:.3f}  CCFR {r['ccfr']:.3f}", fill="black")
         ims.append(cap)
     th = max(i.height for i in ims)
-    out = Image.new("RGB", (3 * tile + 8, 3 * th + 8 + 24), "white")
+    nc = 4
+    nr = (len(ims) + nc - 1) // nc
+    out = Image.new("RGB", (nc * tile + 2 * nc + 2, nr * th + 2 * nr + 2 + 24), "white")
     ImageDraw.Draw(out).text((4, 4), name, fill="black")
     for k, im in enumerate(ims):
-        out.paste(im, (2 + (k % 3) * (tile + 2), 26 + (k // 3) * (th + 2)))
+        out.paste(im, (2 + (k % nc) * (tile + 2), 26 + (k // nc) * (th + 2)))
     out.save(os.path.join(outdir, "sheet.png"))
 
 
@@ -234,7 +249,11 @@ def main():
     ap.add_argument("--raws", nargs="*", default=[os.path.join(dtcli.RAWS, f) for f in
                                                    ("DSC00057.ARW", "DSCF5282.RAF", "DSCF5411.RAF")])
     ap.add_argument("--no-synthetic", action="store_true")
+    ap.add_argument("--stread-device", choices=("nvidia", "cpu"), default="nvidia",
+                    help="device of the STRESS-AD export (default nvidia)")
     a = ap.parse_args()
+    from itest_opencl import DEVICES
+    STREAD_DEVICE.update(DEVICES[a.stread_device])
     os.makedirs(a.out, exist_ok=True)
     dtcli.reset_configdir()
     results = {}

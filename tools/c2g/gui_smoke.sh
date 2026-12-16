@@ -58,6 +58,9 @@ shot("04_stress")
 act("iop/c2g/method", "selection", "item:gradient (Farup)")
 dt.control.sleep(6000)
 shot("05_gradient")
+act("iop/c2g/method", "selection", "item:STRESS-AD (anisotropic diffusion)")
+dt.control.sleep(8000)
+shot("05b_stread")
 act("iop/c2g/strength", "value", "set", 0.0)
 shot("06_strength_0")
 dt.print_log("c2g-smoke: done")
@@ -84,6 +87,6 @@ DISPLAY="$DISPLAY_NUM" timeout 300 "$PREFIX/bin/darktable" \
   --conf ui_last/view=darkroom --conf plugins/darkroom/c2g/expanded=TRUE \
   -d lua -d params --luacmd "$LUA" "$IMG" > "$LOG" 2>&1 || true
 
-grep -E "c2g-smoke|\[c2g\] estimated|\[c2g\] gradient|processed .c2g' on" "$LOG" || true
+grep -E "c2g-smoke|\[c2g\] estimated|\[c2g\] gradient|\[c2g\] STRESS-AD|processed .c2g' on" "$LOG" || true
 echo "screenshots in $SHOTS"
 ls -1 "$SHOTS"

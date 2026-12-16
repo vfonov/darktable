@@ -34,7 +34,12 @@ CASES = {
 # downscaled data (measured: full-size darker by 0.2-0.6 L* on average, 2 px
 # blurred MAD 0.006-0.011, 8 px blurred 0.005-0.009). That is the method, not
 # the port (GEGL has no notion of scale at all), so its limit is wider.
-LIMITS = {"rtcpd": (0.003, None), "gradient": (0.006, None), "stress": (None, 0.015), "stread": (0.006, None)}
+# STRESS-AD (user decision): unblurred MAD < 0.01. Its effect is large (0.30-0.34
+# L*/100) and its gray step (STRESS's) is a strongly non-linear per-pixel
+# function, so pixel-level differences remain where the envelopes agree
+# (measured MAD 0.0066-0.0094, 2 px blurred 0.0027-0.0043; tensor smoothing
+# sigma 1-2 does not change it).
+LIMITS = {"rtcpd": (0.003, None), "gradient": (0.006, None), "stress": (None, 0.015), "stread": (0.01, None)}
 
 
 def L(img):
@@ -96,10 +101,10 @@ class TestConsistency(unittest.TestCase):
 
 
 class TestConsistencyGPU(TestConsistency):
-    """The gradient method on the GPU (OpenCL solver), same limits."""
+    """The gradient method and STRESS-AD on the GPU (OpenCL solvers), same limits."""
     report = os.path.join(dtcli.TOOLS, "out", "validation", "consistency_gpu.txt")
-    cases = {k: CASES[k] for k in ("luminance", "gradient")}
-    methods = ("gradient",)
+    cases = {k: CASES[k] for k in ("luminance", "gradient", "stread")}
+    methods = ("gradient", "stread")
     export_kw = dict(opencl=True, extra_conf=("clplatform_portablecomputinglanguage=FALSE",
                                               "clplatform_nvidiacuda=TRUE"))
 

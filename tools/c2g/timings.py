@@ -32,6 +32,7 @@ DEVICES = {
     "cpu": dict(opencl=False, conf=()),
     "gpu": dict(opencl=True, conf=("clplatform_portablecomputinglanguage=FALSE", "clplatform_nvidiacuda=TRUE")),
 }
+ITER_RE = re.compile(r"\[c2g\] [^\n]*: (\d+) PCG iterations")
 PERF_RE = re.compile(r"took\s+([\d.]+) secs \(([\d.]+) CPU\) \[export\] processed `c2g' on (\w+)")
 PIPE_RE = re.compile(r"\[dev_process_export\] pixel pipeline processing took ([\d.]+) secs")
 
@@ -44,7 +45,7 @@ def main():
     dtcli.reset_configdir()
     tmp = tempfile.mkdtemp(prefix="c2g-timing-")
     lines = ["c2g module time (darktable-cli -d perf, full-size export)\n",
-             "image          method       device  ran on  c2g s   pipe s\n"]
+             "image          method       device  ran on  c2g s   pipe s  PCG its\n"]
     for raw in args.raws:
         name = os.path.basename(raw)
         for dev, cfg in DEVICES.items():
@@ -57,9 +58,11 @@ def main():
                                       extra_conf=cfg["conf"], debug=("perf",))
                 m = PERF_RE.search(log)
                 p = PIPE_RE.search(log)
+                its = ITER_RE.search(log)
                 line = (f"{name:14s} {mtag:12s} {dev:6s}  {m.group(3) if m else '?':6s}  "
                         f"{float(m.group(1)) if m else float('nan'):6.2f}  "
-                        f"{float(p.group(1)) if p else float('nan'):6.2f}\n")
+                        f"{float(p.group(1)) if p else float('nan'):6.2f}  "
+                        f"{its.group(1) if its else '-':>7s}\n")
                 print(line, end="", flush=True)
                 lines.append(line)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)

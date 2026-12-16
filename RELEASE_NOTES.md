@@ -149,6 +149,34 @@ changes (where available).
   between OpenCL and CPU processing and generally to more precise
   results.
 
+- New module "color to gray" (c2g) converts a color image to black and
+  white while keeping the contrast between colors of equal brightness,
+  such as red and green, which an ordinary luminance mix renders as the
+  same gray. It offers five methods:
+
+  - global mixing (Lu/Xu/Jia, GcsDecolor): one channel mix for the whole
+    image, with an "estimate from image" button that picks the weights
+    for the current photo. Fast, and gives no local artifacts.
+
+  - STRESS: local contrast from the darkest and brightest colors in a
+    neighborhood, a port of GIMP/GEGL's "color to gray" filter. Strong
+    local contrast, with some grain in flat areas.
+
+  - STRESS-AD: the same local contrast as STRESS, computed by
+    edge-preserving diffusion instead of random sampling, so flat areas
+    stay smooth (2-5 times less grain than STRESS at similar contrast).
+
+  - gradient (Farup): adds the color contrast of the image's edges to its
+    lightness through diffusion. The result stays close to the luminance
+    image and differs mainly at color edges.
+
+  The strength slider blends from the plain luminance (0%) to the full
+  conversion. All methods run on the GPU with OpenCL, and the darkroom
+  preview matches the exported image. The gradient and STRESS-AD methods
+  process the whole image at once: a full-size export of a 33 MP image
+  takes about 1.5 s (gradient) and 20 s (STRESS-AD) on a fast GPU, and
+  about 30 s and 7 minutes on a 16-thread CPU.
+
 ## UI/UX Improvements
 
 - Added back and forward navigation in collections, with user-assignable

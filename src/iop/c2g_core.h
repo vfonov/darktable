@@ -1312,7 +1312,20 @@ C2G_INLINE double c2g__dot(const float *a, const float *b, const int w, const in
   return s;
 }
 
-/* ---- aggregation multigrid for alpha I + tau G^T D G ------------------ */
+/* ---- black-box multigrid for alpha I + tau G^T D G ---------------------- */
+/*                                                                          */
+/* Vertex-centred coarsening (coarse node (I,J) = fine node (2I,2J)) with    */
+/* operator-dependent interpolation (Dendy, "Black box multigrid", J. Comp.  */
+/* Phys. 48, 1982; de Zeeuw, J. Comp. Appl. Math. 33, 1990): fine nodes     */
+/* between two coarse nodes take weights from the stencil collapsed across  */
+/* the connecting line, the remaining nodes from their full stencil and     */
+/* their neighbours' weights. The hierarchy is built from the lumped        */
+/* operator (positive off-diagonals of the cross term moved to the          */
+/* diagonal, so the interpolation sees an M-matrix); coarse operators are   */
+/* Galerkin P^T A_lumped P with 3x3 stencils. The level-0 smoother and PCG  */
+/* use the true operator, so the solution is unchanged; only convergence    */
+/* differs. Weights: pw[4 k + 2 py + px] for the coarse parent              */
+/* ((i >> 1) + px, (j >> 1) + py) of fine node k = (i, j).                  */
 
 #define C2G_MG_MAX_LEVELS 24
 
@@ -1320,6 +1333,7 @@ typedef struct c2g__mg_level_t
 {
   int w, h;
   float *st;      /* 9 coefficients per node (levels >= 1), k = (dy+1)*3 + (dx+1) */
+  float *pw;      /* 4 interpolation weights per node (all but the coarsest level) */
   float *x, *b, *r;
 } c2g__mg_level_t;
 
@@ -1331,32 +1345,161 @@ typedef struct c2g__mg_t
   float *diag0;
 } c2g__mg_t;
 
-/* add tau * (element matrix of fine cell (i,j)) for nodes in coarse row J */
-C2G_INLINE void c2g__assemble_cell(const c2g__op_t *op, const int i, const int j, const int J, float *st,
-                                   const int cw)
+/* 3x3 stencil s[(dy+1)*3 + (dx+1)] of alpha I + tau G^T D G at node (i,j),
+ * summed from the element matrices of the cells (i,j), (i-1,j), (i,j-1);
+ * lumped: positive off-diagonals moved to the diagonal */
+C2G_INLINE void c2g__op_stencil(const c2g__op_t *op, const int i, const int j, const int lumped, float s[9])
 {
   const int w = op->w, h = op->h;
   const size_t k = (size_t)j * w + i;
-  const int mx = i + 1 < w, my = j + 1 < h;
-  if(!mx && !my) return;
   const float t = op->tau;
-  const float a = mx ? t * op->d11[k] : 0.0f, b = (mx && my) ? t * op->d12[k] : 0.0f,
-              c = my ? t * op->d22[k] : 0.0f;
-  /* nodes 0 = (i,j), 1 = (i+1,j), 2 = (i,j+1) */
-  const int ni[3] = { i, i + 1, i }, nj[3] = { j, j, j + 1 };
-  const int valid[3] = { 1, mx, my };
-  const float K[3][3] = { { a + 2.0f * b + c, -a - b, -c - b }, { -a - b, a, b }, { -c - b, b, c } };
-  for(int p = 0; p < 3; p++)
+  for(int q = 0; q < 9; q++) s[q] = 0.0f;
   {
-    if(!valid[p] || nj[p] / 2 != J) continue;
-    const int I = ni[p] / 2;
-    for(int q = 0; q < 3; q++)
-    {
-      if(!valid[q] || K[p][q] == 0.0f) continue;
-      const int dx = ni[q] / 2 - I, dy = nj[q] / 2 - J;
-      st[9 * ((size_t)J * cw + I) + (dy + 1) * 3 + (dx + 1)] += K[p][q];
-    }
+    /* cell (i,j), node 0 */
+    const int mx = i + 1 < w, my = j + 1 < h;
+    const float a = mx ? t * op->d11[k] : 0.0f, b = (mx && my) ? t * op->d12[k] : 0.0f,
+                c = my ? t * op->d22[k] : 0.0f;
+    s[4] += a + 2.0f * b + c;
+    if(mx) s[5] += -a - b;
+    if(my) s[7] += -c - b;
   }
+  if(i > 0)
+  {
+    /* cell (i-1,j), node 1 */
+    const int my = j + 1 < h;
+    const float a = t * op->d11[k - 1], b = my ? t * op->d12[k - 1] : 0.0f, c = my ? t * op->d22[k - 1] : 0.0f;
+    (void)c;
+    s[4] += a;
+    s[3] += -a - b;
+    if(my) s[6] += b;
+  }
+  if(j > 0)
+  {
+    /* cell (i,j-1), node 2 */
+    const int mx = i + 1 < w;
+    const float a = mx ? t * op->d11[k - w] : 0.0f, b = mx ? t * op->d12[k - w] : 0.0f, c = t * op->d22[k - w];
+    (void)a;
+    s[4] += c;
+    s[1] += -c - b;
+    if(mx) s[2] += b;
+  }
+  s[4] += op->alpha;
+  if(lumped)
+    for(int q = 0; q < 9; q++)
+      if(q != 4 && s[q] > 0.0f)
+      {
+        s[4] += s[q];
+        s[q] = 0.0f;
+      }
+}
+
+/* stencil of node (i,j) of level l: lumped fine operator (l = 0) or the
+ * stored Galerkin stencil */
+C2G_INLINE void c2g__mg_stencil(const c2g__mg_t *mg, const int l, const int i, const int j, float s[9])
+{
+  if(l == 0)
+    c2g__op_stencil(&mg->op, i, j, 1, s);
+  else
+    memcpy(s, mg->lev[l].st + 9 * ((size_t)j * mg->lev[l].w + i), sizeof(float) * 9);
+}
+
+/* interpolation weights of node (i,j) of a level with stencil s: pass 0
+ * handles the nodes on coarse rows or columns, pass 1 the others (they use
+ * their neighbours' pass-0 weights) */
+C2G_INLINE void c2g__mg_weights(const float s[9], const float *pw, const int w, const int h, const int i,
+                                const int j, float out[4])
+{
+  out[0] = out[1] = out[2] = out[3] = 0.0f;
+  const int oi = i & 1, oj = j & 1;
+  if(!oi && !oj)
+    out[0] = 1.0f;
+  else if(oi && !oj)
+  {
+    /* between (i-1,j) and (i+1,j): collapse the stencil vertically */
+    const float aW = s[0] + s[3] + s[6], aE = s[2] + s[5] + s[8], aC = s[1] + s[4] + s[7];
+    if(aC > 0.0f)
+    {
+      out[0] = -aW / aC;
+      out[1] = -aE / aC;
+    }
+    else
+      out[0] = out[1] = 0.5f;
+    if(i + 1 >= w) out[1] = 0.0f;
+  }
+  else if(!oi && oj)
+  {
+    const float aS = s[0] + s[1] + s[2], aN = s[6] + s[7] + s[8], aC = s[3] + s[4] + s[5];
+    if(aC > 0.0f)
+    {
+      out[0] = -aS / aC;
+      out[2] = -aN / aC;
+    }
+    else
+      out[0] = out[2] = 0.5f;
+    if(j + 1 >= h) out[2] = 0.0f;
+  }
+  else
+  {
+    /* from the full stencil and the neighbours' weights */
+    const float sc = s[4];
+    const int X0 = i >> 1, Y0 = j >> 1;
+    for(int dy = -1; dy <= 1; dy++)
+      for(int dx = -1; dx <= 1; dx++)
+      {
+        if(!dx && !dy) continue;
+        const int ni = i + dx, nj = j + dy;
+        if(ni < 0 || nj < 0 || ni >= w || nj >= h) continue;
+        const float c = s[(dy + 1) * 3 + dx + 1];
+        if(c == 0.0f) continue;
+        const float *wn = pw + 4 * ((size_t)nj * w + ni);
+        for(int q = 0; q < 4; q++)
+        {
+          if(wn[q] == 0.0f) continue;
+          const int X = (ni >> 1) + (q & 1), Y = (nj >> 1) + (q >> 1);
+          out[(Y - Y0) * 2 + (X - X0)] -= c * wn[q] / sc;
+        }
+      }
+    if(i + 1 >= w) out[1] = out[3] = 0.0f;
+    if(j + 1 >= h) out[2] = out[3] = 0.0f;
+  }
+}
+
+/* Galerkin stencil of coarse node (I,J) of level l+1: sum over the fine
+ * nodes k interpolating from it and their stencil neighbours n of
+ * P(k,IJ) A(k,n) P(n,.) (fixed order) */
+C2G_INLINE void c2g__mg_rap(const c2g__mg_t *mg, const int l, const int I, const int J, float cs[9])
+{
+  const c2g__mg_level_t *F = &mg->lev[l];
+  const int w = F->w, h = F->h;
+  for(int q = 0; q < 9; q++) cs[q] = 0.0f;
+  for(int ey = -1; ey <= 1; ey++)
+    for(int ex = -1; ex <= 1; ex++)
+    {
+      const int i = 2 * I + ex, j = 2 * J + ey;
+      if(i < 0 || j < 0 || i >= w || j >= h) continue;
+      const int px = I - (i >> 1), py = J - (j >> 1);
+      if(px < 0 || px > 1 || py < 0 || py > 1) continue;
+      const float wk = F->pw[4 * ((size_t)j * w + i) + 2 * py + px];
+      if(wk == 0.0f) continue;
+      float s[9];
+      c2g__mg_stencil(mg, l, i, j, s);
+      for(int dy = -1; dy <= 1; dy++)
+        for(int dx = -1; dx <= 1; dx++)
+        {
+          const float v = s[(dy + 1) * 3 + dx + 1];
+          if(v == 0.0f) continue;
+          const int ni = i + dx, nj = j + dy;
+          if(ni < 0 || nj < 0 || ni >= w || nj >= h) continue;
+          const float *wn = F->pw + 4 * ((size_t)nj * w + ni);
+          const float wv = wk * v;
+          for(int q = 0; q < 4; q++)
+          {
+            if(wn[q] == 0.0f) continue;
+            const int X = (ni >> 1) + (q & 1), Y = (nj >> 1) + (q >> 1);
+            cs[(Y - J + 1) * 3 + (X - I + 1)] += wv * wn[q];
+          }
+        }
+    }
 }
 
 C2G_INLINE void c2g__mg_build(c2g__mg_t *mg, const c2g__op_t *op)
@@ -1397,57 +1540,31 @@ C2G_INLINE void c2g__mg_build(c2g__mg_t *mg, const c2g__op_t *op)
       const float d = op->alpha + op->tau * c2g__opA_diag(op, i, j);
       mg->diag0[(size_t)j * w + i] = d > 0.0f ? d : 1.0f;
     }
-  if(nl < 2) return;
-  /* level 1: Galerkin of the fine operator with 2x2 piecewise-constant
-   * aggregation; coarse row J receives elements of fine rows 2J-1 .. 2J+1 */
+  for(int l = 0; l + 1 < nl; l++)
   {
-    const int cw = mg->lev[1].w, ch = mg->lev[1].h;
-    float *st = mg->lev[1].st;
+    c2g__mg_level_t *F = &mg->lev[l];
+    c2g__mg_level_t *C = &mg->lev[l + 1];
+    const int fw = F->w, fh = F->h;
+    F->pw = (float *)calloc(4 * (size_t)fw * fh, sizeof(float));
+    for(int pass = 0; pass < 2; pass++)
+    {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-    for(int J = 0; J < ch; J++)
-    {
-      for(int jj = 2 * J - 1; jj <= 2 * J + 1; jj++)
-      {
-        if(jj < 0 || jj >= h) continue;
-        for(int i = 0; i < w; i++) c2g__assemble_cell(op, i, jj, J, st, cw);
-      }
-      /* alpha * (number of fine nodes in the aggregate) on the diagonal */
-      for(int I = 0; I < cw; I++)
-      {
-        const int nx = (2 * I + 1 < w) ? 2 : 1, ny = (2 * J + 1 < h) ? 2 : 1;
-        st[9 * ((size_t)J * cw + I) + 4] += op->alpha * nx * ny;
-      }
+      for(int j = 0; j < fh; j++)
+        for(int i = 0; i < fw; i++)
+        {
+          if(((i & 1) && (j & 1)) != pass) continue;
+          float st[9];
+          c2g__mg_stencil(mg, l, i, j, st);
+          c2g__mg_weights(st, F->pw, fw, fh, i, j, F->pw + 4 * ((size_t)j * fw + i));
+        }
     }
-  }
-  /* deeper levels: Galerkin from the stencils */
-  for(int l = 2; l < nl; l++)
-  {
-    const c2g__mg_level_t *F = &mg->lev[l - 1];
-    c2g__mg_level_t *C = &mg->lev[l];
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
     for(int J = 0; J < C->h; J++)
-      for(int I = 0; I < C->w; I++)
-      {
-        float *cs = C->st + 9 * ((size_t)J * C->w + I);
-        for(int cj = 2 * J; cj <= 2 * J + 1 && cj < F->h; cj++)
-          for(int ci = 2 * I; ci <= 2 * I + 1 && ci < F->w; ci++)
-          {
-            const float *fs = F->st + 9 * ((size_t)cj * F->w + ci);
-            for(int dy = -1; dy <= 1; dy++)
-              for(int dx = -1; dx <= 1; dx++)
-              {
-                const float v = fs[(dy + 1) * 3 + (dx + 1)];
-                if(v == 0.0f) continue;
-                const int ni = ci + dx, nj = cj + dy;
-                if(ni < 0 || nj < 0 || ni >= F->w || nj >= F->h) continue;
-                cs[(nj / 2 - J + 1) * 3 + (ni / 2 - I + 1)] += v;
-              }
-          }
-      }
+      for(int I = 0; I < C->w; I++) c2g__mg_rap(mg, l, I, J, C->st + 9 * ((size_t)J * C->w + I));
   }
 }
 
@@ -1459,6 +1576,7 @@ C2G_INLINE void c2g__mg_free(c2g__mg_t *mg)
     free(mg->lev[l].b);
     free(mg->lev[l].r);
     free(mg->lev[l].st);
+    free(mg->lev[l].pw);
   }
   free(mg->diag0);
   memset(mg, 0, sizeof(*mg));
@@ -1522,6 +1640,39 @@ C2G_INLINE void c2g__mg_residual(const c2g__mg_t *mg, const int l, const float *
     }
 }
 
+/* restriction P^T r at coarse node (I,J): fine nodes 2I-1, 2I, 2I+1 use
+ * parent slot 1, 0, 0 (likewise in y); weights outside the image are 0 */
+C2G_INLINE float c2g__mg_restrict_point(const c2g__mg_level_t *L, const int I, const int J)
+{
+  float s = 0.0f;
+  for(int ey = -1; ey <= 1; ey++)
+  {
+    const int j = 2 * J + ey;
+    if(j < 0 || j >= L->h) continue;
+    const int py = ey < 0;
+    for(int ex = -1; ex <= 1; ex++)
+    {
+      const int i = 2 * I + ex;
+      if(i < 0 || i >= L->w) continue;
+      const size_t k = (size_t)j * L->w + i;
+      s += L->pw[4 * k + 2 * py + (ex < 0)] * L->r[k];
+    }
+  }
+  return s;
+}
+
+/* prolongation (P x_c) at fine node (i,j); parents outside the coarse grid
+ * have weight 0 and are clamped */
+C2G_INLINE float c2g__mg_prolong_point(const c2g__mg_level_t *L, const c2g__mg_level_t *C, const int i,
+                                       const int j)
+{
+  const float *wk = L->pw + 4 * ((size_t)j * L->w + i);
+  const int X0 = i >> 1, Y0 = j >> 1;
+  const int X1 = X0 + 1 < C->w ? X0 + 1 : X0, Y1 = Y0 + 1 < C->h ? Y0 + 1 : Y0;
+  const float *r0 = C->x + (size_t)Y0 * C->w, *r1 = C->x + (size_t)Y1 * C->w;
+  return wk[0] * r0[X0] + wk[1] * r0[X1] + wk[2] * r1[X0] + wk[3] * r1[X1];
+}
+
 /* V-cycle: x_l = M_l b_l, starting from x_l = 0; symmetric (forward colour
  * order before, reverse after the coarse correction) */
 C2G_INLINE void c2g__mg_vcycle(c2g__mg_t *mg, const int l)
@@ -1545,19 +1696,13 @@ C2G_INLINE void c2g__mg_vcycle(c2g__mg_t *mg, const int l)
 #pragma omp parallel for schedule(static)
 #endif
   for(int J = 0; J < C->h; J++)
-    for(int I = 0; I < C->w; I++)
-    {
-      float s = 0.0f;
-      for(int j = 2 * J; j <= 2 * J + 1 && j < L->h; j++)
-        for(int i = 2 * I; i <= 2 * I + 1 && i < L->w; i++) s += L->r[(size_t)j * L->w + i];
-      C->b[(size_t)J * C->w + I] = s;
-    }
+    for(int I = 0; I < C->w; I++) C->b[(size_t)J * C->w + I] = c2g__mg_restrict_point(L, I, J);
   c2g__mg_vcycle(mg, l + 1);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
   for(int j = 0; j < L->h; j++)
-    for(int i = 0; i < L->w; i++) L->x[(size_t)j * L->w + i] += C->x[(size_t)(j / 2) * C->w + i / 2];
+    for(int i = 0; i < L->w; i++) L->x[(size_t)j * L->w + i] += c2g__mg_prolong_point(L, C, i, j);
   for(int s = 0; s < 2; s++) c2g__mg_smooth(mg, l, L->x, L->b, 1);
 }
 

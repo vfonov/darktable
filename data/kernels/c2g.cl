@@ -441,73 +441,194 @@ c2g_mg_diag0(global float *diag, global const float *d11, global const float *d1
   diag[k] = d > 0.0f ? d : 1.0f;
 }
 
-/* c2g__mg_build, level 1 (c2g__assemble_cell): gathered per coarse node
- * (I, J) over the fine cells whose nodes aggregate into it, in the CPU's
- * order (rows, then columns, then element entries) */
-kernel void
-c2g_mg_assemble1(global float *st, global const float *d11, global const float *d12, global const float *d22,
-                 const int w, const int h, const int cw, const int ch, const float alpha, const float tau)
+/* ---- black-box multigrid build (c2g__mg_build): same expressions and
+ * summation order as the CPU, one work item per node ---- */
+
+/* correctly rounded float division: OpenCL allows 2.5 ulp for float
+ * division and NVIDIA uses it, which changes the interpolation weights
+ * against the CPU. A double quotient rounded to float equals the correctly
+ * rounded float quotient (53 >= 2*24 + 2 bits). NVIDIA folds a plain
+ * (float)((double)a / b) back into its float division; the residual step
+ * prevents that. Without fp64 the plain division is used (results then
+ * differ in the last bits). */
+#ifdef cl_khr_fp64
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+static inline float c2g_div(const float a, const float b)
 {
-  const int I = get_global_id(0);
-  const int J = get_global_id(1);
-  if(I >= cw || J >= ch) return;
-  float acc[9] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-  for(int j = 2 * J - 1; j <= 2 * J + 1; j++)
+  /* the residual step keeps the compiler from folding the double quotient
+   * back into a (not correctly rounded) float division */
+  const double da = a, db = b;
+  const double q = da / db;
+  return (float)(q + fma(-q, db, da) / db);
+}
+#define C2G_DIV(a, b) c2g_div(a, b)
+#else
+#define C2G_DIV(a, b) ((a) / (b))
+#endif
+
+/* c2g__op_stencil */
+static inline void c2g_op_stencil(global const float *d11, global const float *d12, global const float *d22,
+                                  const int w, const int h, const float alpha, const float tau, const int i,
+                                  const int j, const int lumped, float *s)
+{
+  const size_t k = (size_t)j * w + i;
+  for(int q = 0; q < 9; q++) s[q] = 0.0f;
   {
-    if(j < 0 || j >= h) continue;
-    for(int i = max(2 * I - 1, 0); i <= 2 * I + 1 && i < w; i++)
-    {
-      const size_t k = (size_t)j * w + i;
-      const int mx = i + 1 < w, my = j + 1 < h;
-      if(!mx && !my) continue;
-      const float a = mx ? tau * d11[k] : 0.0f, b = (mx && my) ? tau * d12[k] : 0.0f,
-                  c = my ? tau * d22[k] : 0.0f;
-      const int ni[3] = { i, i + 1, i }, nj[3] = { j, j, j + 1 };
-      const int valid[3] = { 1, mx, my };
-      const float K[3][3] = { { a + 2.0f * b + c, -a - b, -c - b }, { -a - b, a, b }, { -c - b, b, c } };
-      for(int p = 0; p < 3; p++)
-      {
-        if(!valid[p] || nj[p] / 2 != J || ni[p] / 2 != I) continue;
-        for(int q = 0; q < 3; q++)
-        {
-          if(!valid[q] || K[p][q] == 0.0f) continue;
-          const int dx = ni[q] / 2 - I, dy = nj[q] / 2 - J;
-          acc[(dy + 1) * 3 + (dx + 1)] += K[p][q];
-        }
-      }
-    }
+    const int mx = i + 1 < w, my = j + 1 < h;
+    const float a = mx ? tau * d11[k] : 0.0f, b = (mx && my) ? tau * d12[k] : 0.0f, c = my ? tau * d22[k] : 0.0f;
+    s[4] += a + 2.0f * b + c;
+    if(mx) s[5] += -a - b;
+    if(my) s[7] += -c - b;
   }
-  const int nx = (2 * I + 1 < w) ? 2 : 1, ny = (2 * J + 1 < h) ? 2 : 1;
-  acc[4] += alpha * nx * ny;
-  global float *o = st + 9 * ((size_t)J * cw + I);
-  for(int t = 0; t < 9; t++) o[t] = acc[t];
+  if(i > 0)
+  {
+    const int my = j + 1 < h;
+    const float a = tau * d11[k - 1], b = my ? tau * d12[k - 1] : 0.0f;
+    s[4] += a;
+    s[3] += -a - b;
+    if(my) s[6] += b;
+  }
+  if(j > 0)
+  {
+    const int mx = i + 1 < w;
+    const float b = mx ? tau * d12[k - w] : 0.0f, c = tau * d22[k - w];
+    s[4] += c;
+    s[1] += -c - b;
+    if(mx) s[2] += b;
+  }
+  s[4] += alpha;
+  if(lumped)
+    for(int q = 0; q < 9; q++)
+      if(q != 4 && s[q] > 0.0f)
+      {
+        s[4] += s[q];
+        s[q] = 0.0f;
+      }
 }
 
-/* c2g__mg_build, deeper levels: Galerkin from the finer stencils */
+/* c2g__mg_stencil: level 0 from D (lumped), else the stored stencil */
+static inline void c2g_level_stencil(const int l0, global const float *d11, global const float *d12,
+                                     global const float *d22, global const float *st, const int w, const int h,
+                                     const float alpha, const float tau, const int i, const int j, float *s)
+{
+  if(l0)
+    c2g_op_stencil(d11, d12, d22, w, h, alpha, tau, i, j, 1, s);
+  else
+    for(int q = 0; q < 9; q++) s[q] = st[9 * ((size_t)j * w + i) + q];
+}
+
+/* c2g__mg_weights, pass 0 (nodes on coarse rows/columns) or 1 (the others).
+ * Level 0: l0 = 1, D given (st unused); else st given (D unused). */
 kernel void
-c2g_mg_coarsen(global const float *fst, global float *cst, const int fw, const int fh, const int cw,
-               const int ch)
+c2g_mg_weights(global const float *d11, global const float *d12, global const float *d22,
+               global const float *st, global float *pw, const int w, const int h, const float alpha,
+               const float tau, const int l0, const int pass)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= w || j >= h) return;
+  const int oi = i & 1, oj = j & 1;
+  if((oi && oj) != pass) return;
+  float s[9];
+  c2g_level_stencil(l0, d11, d12, d22, st, w, h, alpha, tau, i, j, s);
+  float out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+  if(!oi && !oj)
+    out[0] = 1.0f;
+  else if(oi && !oj)
+  {
+    const float aW = s[0] + s[3] + s[6], aE = s[2] + s[5] + s[8], aC = s[1] + s[4] + s[7];
+    if(aC > 0.0f)
+    {
+      out[0] = C2G_DIV(-aW, aC);
+      out[1] = C2G_DIV(-aE, aC);
+    }
+    else
+      out[0] = out[1] = 0.5f;
+    if(i + 1 >= w) out[1] = 0.0f;
+  }
+  else if(!oi && oj)
+  {
+    const float aS = s[0] + s[1] + s[2], aN = s[6] + s[7] + s[8], aC = s[3] + s[4] + s[5];
+    if(aC > 0.0f)
+    {
+      out[0] = C2G_DIV(-aS, aC);
+      out[2] = C2G_DIV(-aN, aC);
+    }
+    else
+      out[0] = out[2] = 0.5f;
+    if(j + 1 >= h) out[2] = 0.0f;
+  }
+  else
+  {
+    const float sc = s[4];
+    const int X0 = i >> 1, Y0 = j >> 1;
+    for(int dy = -1; dy <= 1; dy++)
+      for(int dx = -1; dx <= 1; dx++)
+      {
+        if(!dx && !dy) continue;
+        const int ni = i + dx, nj = j + dy;
+        if(ni < 0 || nj < 0 || ni >= w || nj >= h) continue;
+        const float c = s[(dy + 1) * 3 + dx + 1];
+        if(c == 0.0f) continue;
+        global const float *wn = pw + 4 * ((size_t)nj * w + ni);
+        for(int q = 0; q < 4; q++)
+        {
+          const float wq = wn[q];
+          if(wq == 0.0f) continue;
+          const int X = (ni >> 1) + (q & 1), Y = (nj >> 1) + (q >> 1);
+          out[(Y - Y0) * 2 + (X - X0)] -= C2G_DIV(c * wq, sc);
+        }
+      }
+    if(i + 1 >= w) out[1] = out[3] = 0.0f;
+    if(j + 1 >= h) out[2] = out[3] = 0.0f;
+  }
+  global float *o = pw + 4 * ((size_t)j * w + i);
+  for(int q = 0; q < 4; q++) o[q] = out[q];
+}
+
+/* c2g__mg_rap: Galerkin stencil of coarse node (I, J); arguments as
+ * c2g_mg_weights for the fine level */
+kernel void
+c2g_mg_rap(global const float *d11, global const float *d12, global const float *d22, global const float *st,
+           global const float *pw, global float *cst, const int w, const int h, const int cw, const int ch,
+           const float alpha, const float tau, const int l0)
 {
   const int I = get_global_id(0);
   const int J = get_global_id(1);
   if(I >= cw || J >= ch) return;
-  float acc[9] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-  for(int cj = 2 * J; cj <= 2 * J + 1 && cj < fh; cj++)
-    for(int ci = 2 * I; ci <= 2 * I + 1 && ci < fw; ci++)
+  float cs[9];
+  for(int q = 0; q < 9; q++) cs[q] = 0.0f;
+  for(int ey = -1; ey <= 1; ey++)
+    for(int ex = -1; ex <= 1; ex++)
     {
-      global const float *fs = fst + 9 * ((size_t)cj * fw + ci);
+      const int i = 2 * I + ex, j = 2 * J + ey;
+      if(i < 0 || j < 0 || i >= w || j >= h) continue;
+      const int px = I - (i >> 1), py = J - (j >> 1);
+      if(px < 0 || px > 1 || py < 0 || py > 1) continue;
+      const float wk = pw[4 * ((size_t)j * w + i) + 2 * py + px];
+      if(wk == 0.0f) continue;
+      float s[9];
+      c2g_level_stencil(l0, d11, d12, d22, st, w, h, alpha, tau, i, j, s);
       for(int dy = -1; dy <= 1; dy++)
         for(int dx = -1; dx <= 1; dx++)
         {
-          const float v = fs[(dy + 1) * 3 + (dx + 1)];
+          const float v = s[(dy + 1) * 3 + dx + 1];
           if(v == 0.0f) continue;
-          const int ni = ci + dx, nj = cj + dy;
-          if(ni < 0 || nj < 0 || ni >= fw || nj >= fh) continue;
-          acc[(nj / 2 - J + 1) * 3 + (ni / 2 - I + 1)] += v;
+          const int ni = i + dx, nj = j + dy;
+          if(ni < 0 || nj < 0 || ni >= w || nj >= h) continue;
+          global const float *wn = pw + 4 * ((size_t)nj * w + ni);
+          const float wv = wk * v;
+          for(int q = 0; q < 4; q++)
+          {
+            const float wq = wn[q];
+            if(wq == 0.0f) continue;
+            const int X = (ni >> 1) + (q & 1), Y = (nj >> 1) + (q >> 1);
+            cs[(Y - J + 1) * 3 + (X - I + 1)] += wv * wq;
+          }
         }
     }
   global float *o = cst + 9 * ((size_t)J * cw + I);
-  for(int t = 0; t < 9; t++) o[t] = acc[t];
+  for(int q = 0; q < 9; q++) o[q] = cs[q];
 }
 
 /* c2g__mg_smooth, level 0, one colour (pi, pj) of the 4-colour sweep */
@@ -577,28 +698,44 @@ c2g_mg_resid_st(global const float *x, global const float *b, global float *r, g
   r[k] = b[k] - (st[9 * k + 4] * x[k] + c2g_stencil_offdiag(st, x, w, i, j));
 }
 
-/* c2g__mg_vcycle: restriction (sum over the 2x2 aggregate) */
+/* c2g__mg_restrict_point */
 kernel void
-c2g_mg_restrict(global const float *fr, global float *cb, const int fw, const int fh, const int cw,
-                const int ch)
+c2g_mg_restrict(global const float *fr, global const float *pw, global float *cb, const int fw, const int fh,
+                const int cw, const int ch)
 {
   const int I = get_global_id(0);
   const int J = get_global_id(1);
   if(I >= cw || J >= ch) return;
   float s = 0.0f;
-  for(int j = 2 * J; j <= 2 * J + 1 && j < fh; j++)
-    for(int i = 2 * I; i <= 2 * I + 1 && i < fw; i++) s += fr[(size_t)j * fw + i];
+  for(int ey = -1; ey <= 1; ey++)
+  {
+    const int j = 2 * J + ey;
+    if(j < 0 || j >= fh) continue;
+    const int py = ey < 0;
+    for(int ex = -1; ex <= 1; ex++)
+    {
+      const int i = 2 * I + ex;
+      if(i < 0 || i >= fw) continue;
+      const size_t k = (size_t)j * fw + i;
+      s += pw[4 * k + 2 * py + (ex < 0)] * fr[k];
+    }
+  }
   cb[(size_t)J * cw + I] = s;
 }
 
-/* c2g__mg_vcycle: piecewise-constant prolongation, added */
+/* c2g__mg_prolong_point, added */
 kernel void
-c2g_mg_prolong(global const float *cx, global float *fx, const int fw, const int fh, const int cw)
+c2g_mg_prolong(global const float *cx, global const float *pw, global float *fx, const int fw, const int fh,
+               const int cw, const int ch)
 {
   const int i = get_global_id(0);
   const int j = get_global_id(1);
   if(i >= fw || j >= fh) return;
-  fx[(size_t)j * fw + i] += cx[(size_t)(j / 2) * cw + i / 2];
+  global const float *wk = pw + 4 * ((size_t)j * fw + i);
+  const int X0 = i >> 1, Y0 = j >> 1;
+  const int X1 = X0 + 1 < cw ? X0 + 1 : X0, Y1 = Y0 + 1 < ch ? Y0 + 1 : Y0;
+  global const float *r0 = cx + (size_t)Y0 * cw, *r1 = cx + (size_t)Y1 * cw;
+  fx[(size_t)j * fw + i] += wk[0] * r0[X0] + wk[1] * r0[X1] + wk[2] * r1[X0] + wk[3] * r1[X1];
 }
 
 /* vector helpers on w x h planes */

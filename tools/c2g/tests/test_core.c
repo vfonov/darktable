@@ -1135,6 +1135,171 @@ static void test_stread_scale(void)
   free(small); free(img_small); free(full_small); free(full); free(img);
 }
 
+/* ---- black-box multigrid ------------------------------------------------ */
+
+static void random_tensor(float *d11, float *d12, float *d22, int w, int h, int edges, uint64_t seed)
+{
+  for(int k = 0; k < w * h; k++)
+  {
+    const int i = k % w, j = k / w;
+    const float edge = edges && (abs(i - w / 3) < 2 || abs(j - h / 4 - i / 2) < 2) ? 1e-4f : 1.0f;
+    const float th = 6.2832f * c2g_hash_to_unit(c2g_hash4(seed, k, 0, 0));
+    const float l1 = edge * (0.05f + 0.95f * c2g_hash_to_unit(c2g_hash4(seed, k, 1, 0))), l2 = 1.0f;
+    const float c = cosf(th), sn = sinf(th);
+    d11[k] = l1 * c * c + l2 * sn * sn;
+    d12[k] = (l1 - l2) * c * sn;
+    d22[k] = l1 * sn * sn + l2 * c * c;
+  }
+}
+
+/* stencil of alpha I + tau G^T D G equals the operator applied to unit vectors;
+ * the lumped stencil has no positive off-diagonal and the same row sums */
+static void test_mg_op_stencil(void)
+{
+  const int w = 9, h = 7, n = w * h;
+  float d11[63], d12[63], d22[63], e[63], y[63];
+  random_tensor(d11, d12, d22, w, h, 0, 11);
+  const c2g__op_t op = { d11, d12, d22, w, h, 1.5f, 3.0f };
+  int bad = 0, badl = 0;
+  for(int q = 0; q < n; q++)
+  {
+    memset(e, 0, sizeof(e));
+    e[q] = 1.0f;
+    c2g__op_apply(&op, e, y); /* column q = row q (symmetric) */
+    const int qi = q % w, qj = q / w;
+    float s[9], sl[9];
+    c2g__op_stencil(&op, qi, qj, 0, s);
+    c2g__op_stencil(&op, qi, qj, 1, sl);
+    float rs = 0.0f, rsl = 0.0f;
+    for(int dy = -1; dy <= 1; dy++)
+      for(int dx = -1; dx <= 1; dx++)
+      {
+        const int i = qi + dx, j = qj + dy, t = (dy + 1) * 3 + dx + 1;
+        const float expect = (i >= 0 && j >= 0 && i < w && j < h) ? y[j * w + i] : 0.0f;
+        bad += fabsf(s[t] - expect) > 1e-5f;
+        if(t != 4) badl += sl[t] > 0.0f;
+        rs += s[t];
+        rsl += sl[t];
+      }
+    bad += fabsf(rs - rsl) > 1e-5f;
+    /* nothing outside the 3x3 stencil */
+    for(int k = 0; k < n; k++)
+      if(abs(k % w - qi) > 1 || abs(k / w - qj) > 1) bad += y[k] != 0.0f;
+  }
+  CHECK(bad == 0);
+  CHECK(badl == 0);
+}
+
+/* coarse stencils = dense P^T A_lumped P, P from the stored weights */
+static void test_mg_galerkin(void)
+{
+  const int sizes[2][2] = { { 13, 11 }, { 12, 10 } };
+  for(int si = 0; si < 2; si++)
+  {
+    const int w = sizes[si][0], h = sizes[si][1], n = w * h;
+    float *d11 = malloc(4 * n), *d12 = malloc(4 * n), *d22 = malloc(4 * n);
+    random_tensor(d11, d12, d22, w, h, 1, 21 + si);
+    const c2g__op_t op = { d11, d12, d22, w, h, 1.2f, 40.0f };
+    c2g__mg_t mg;
+    c2g__mg_build(&mg, &op);
+    CHECK(mg.nlev >= 2);
+    const int cw = mg.lev[1].w, ch = mg.lev[1].h, nc = cw * ch;
+    CHECK(cw == (w + 1) / 2 && ch == (h + 1) / 2);
+    /* dense P (n x nc) and lumped A */
+    double *P = calloc((size_t)n * nc, sizeof(double)), *A = calloc((size_t)n * n, sizeof(double));
+    for(int k = 0; k < n; k++)
+      for(int q = 0; q < 4; q++)
+      {
+        const float wt = mg.lev[0].pw[4 * k + q];
+        if(wt == 0.0f) continue;
+        const int X = (k % w) / 2 + (q & 1), Y = (k / w) / 2 + (q >> 1);
+        CHECK(X < cw && Y < ch);
+        if(X < cw && Y < ch) P[(size_t)k * nc + Y * cw + X] = wt;
+      }
+    for(int k = 0; k < n; k++)
+    {
+      float sl[9];
+      c2g__op_stencil(&op, k % w, k / w, 1, sl);
+      for(int t = 0; t < 9; t++)
+      {
+        const int i = k % w + t % 3 - 1, j = k / w + t / 3 - 1;
+        if(i >= 0 && j >= 0 && i < w && j < h) A[(size_t)k * n + j * w + i] = sl[t];
+      }
+    }
+    double maxerr = 0.0, maxv = 0.0;
+    for(int I = 0; I < nc; I++)
+      for(int J = 0; J < nc; J++)
+      {
+        double v = 0.0;
+        for(int k = 0; k < n; k++)
+        {
+          if(P[(size_t)k * nc + I] == 0.0) continue;
+          for(int l = 0; l < n; l++) v += P[(size_t)k * nc + I] * A[(size_t)k * n + l] * P[(size_t)l * nc + J];
+        }
+        const int dx = J % cw - I % cw, dy = J / cw - I / cw;
+        double got = 0.0;
+        if(abs(dx) <= 1 && abs(dy) <= 1) got = mg.lev[1].st[9 * (size_t)I + (dy + 1) * 3 + dx + 1];
+        maxerr = fmax(maxerr, fabs(got - v));
+        maxv = fmax(maxv, fabs(v));
+      }
+    printf("  galerkin %dx%d: max |st - P^T A P| %.2e (max entry %.2e)\n", w, h, maxerr, maxv);
+    CHECK(maxerr < 1e-5 * maxv);
+    free(P); free(A);
+    c2g__mg_free(&mg);
+    free(d11); free(d12); free(d22);
+  }
+}
+
+/* with D = I and alpha -> 0 the interpolation reproduces constants */
+static void test_mg_constants(void)
+{
+  const int w = 33, h = 26, n = w * h;
+  float *d11 = malloc(4 * n), *d12 = calloc(n, 4), *d22 = malloc(4 * n);
+  for(int k = 0; k < n; k++) d11[k] = d22[k] = 1.0f;
+  const c2g__op_t op = { d11, d12, d22, w, h, 1e-6f, 1.0f };
+  c2g__mg_t mg;
+  c2g__mg_build(&mg, &op);
+  double maxdev = 0.0;
+  for(int k = 0; k < n; k++)
+  {
+    double s = 0.0;
+    for(int q = 0; q < 4; q++) s += mg.lev[0].pw[4 * k + q];
+    maxdev = fmax(maxdev, fabs(s - 1.0));
+  }
+  CHECK(maxdev < 1e-4);
+  c2g__mg_free(&mg);
+  free(d11); free(d12); free(d22);
+}
+
+/* iteration counts: isotropic and edge-stopping, large tau */
+static void test_mg_iterations(void)
+{
+  const int w = 257, h = 193, n = w * h;
+  float *d11 = malloc(4 * n), *d12 = malloc(4 * n), *d22 = malloc(4 * n);
+  float *xs = malloc(4 * n), *b = malloc(4 * n), *x = malloc(4 * n);
+  for(int k = 0; k < n; k++) xs[k] = 0.5f + 0.3f * sinf(0.05f * (k % w)) * cosf(0.03f * (k / w));
+  for(int edges = 0; edges < 2; edges++)
+  {
+    if(edges)
+      random_tensor(d11, d12, d22, w, h, 1, 31);
+    else
+      for(int k = 0; k < n; k++) { d11[k] = d22[k] = 1.0f; d12[k] = 0.0f; }
+    const c2g__op_t op = { d11, d12, d22, w, h, 1.5f, 10000.0f };
+    c2g__op_apply(&op, xs, b);
+    for(int k = 0; k < n; k++) x[k] = 0.0f;
+    c2g__mg_t mg;
+    c2g__mg_build(&mg, &op);
+    int it = 0;
+    double res = 0.0;
+    c2g__pcg_run(&mg, b, x, 500, 1e-5, &it, &res);
+    c2g__mg_free(&mg);
+    printf("  %s: %d PCG iterations, residual %.2e\n", edges ? "edges" : "isotropic", it, res);
+    CHECK(res <= 1e-5);
+    CHECK(it <= (edges ? 25 : 8));
+  }
+  free(d11); free(d12); free(d22); free(xs); free(b); free(x);
+}
+
 int main(void)
 {
   RUN(test_srgb_transfer);
@@ -1170,6 +1335,10 @@ int main(void)
   RUN(test_tensor_sign_alignment);
   RUN(test_solver_manufactured);
   RUN(test_solver_shifted);
+  RUN(test_mg_op_stencil);
+  RUN(test_mg_galerkin);
+  RUN(test_mg_constants);
+  RUN(test_mg_iterations);
   RUN(test_gradient_radius_zero_is_lstar);
   RUN(test_gradient_neutral_identity);
   RUN(test_stread_defaults);

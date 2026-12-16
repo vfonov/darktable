@@ -144,9 +144,18 @@ class TestSolverStages(GradientCase):
     def test_multigrid_stencils(self):
         for name, src in self.inputs.items():
             outs = self.run_all("gmg", src, name)
-            res = self.report("gmg", name, "st/rel", outs, rel=True)
+            w, h = (int(v) for v in np.fromfile(src, np.int32, count=2))
+            # diagonal and stencils of levels 1.., then the weights of levels 0..nlev-2
+            n_st, lw, lh = w * h, w, h
+            while lw > 8 and lh > 8:
+                lw, lh = (lw + 1) // 2, (lh + 1) // 2
+                n_st += 9 * lw * lh
+            res = self.report("gmg", name, "st/rel", {d: o[:n_st] for d, o in outs.items()}, rel=True)
+            resw = self.report("gmg", name, "pw/abs", {d: o[n_st:] for d, o in outs.items()})
             with self.subTest(image=name):
                 for pair, (mean, p999, mx) in res.items():
+                    self.assertLess(mx, 1e-5, pair)
+                for pair, (mean, p999, mx) in resw.items():
                     self.assertLess(mx, 1e-5, pair)
 
     def test_vcycle(self):

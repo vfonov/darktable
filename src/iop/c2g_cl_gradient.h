@@ -40,8 +40,8 @@ enum
   C2G_K_ADJ,
   C2G_K_OP,
   C2G_K_DIAG0,
-  C2G_K_ASSEMBLE1,
-  C2G_K_COARSEN,
+  C2G_K_WEIGHTS,
+  C2G_K_RAP,
   C2G_K_SMOOTH0,
   C2G_K_SMOOTH_ST,
   C2G_K_RESID0,
@@ -70,7 +70,7 @@ enum
 
 static const char *const c2g_cl_kernel_names[C2G_K_COUNT]
     = { "c2g_grad_metric", "c2g_grad_blur",   "c2g_grad_fields",  "c2g_grad_dv",    "c2g_grad_adj",
-        "c2g_grad_op",     "c2g_mg_diag0",    "c2g_mg_assemble1", "c2g_mg_coarsen", "c2g_mg_smooth0",
+        "c2g_grad_op",     "c2g_mg_diag0",    "c2g_mg_weights",   "c2g_mg_rap", "c2g_mg_smooth0",
         "c2g_mg_smooth_st", "c2g_mg_resid0",  "c2g_mg_resid_st",  "c2g_mg_restrict", "c2g_mg_prolong",
         "c2g_vfill",       "c2g_vcopy",       "c2g_vsub",         "c2g_vaxpy2",     "c2g_vxpby",
         "c2g_vstep",       "c2g_vclip",       "c2g_vdot",         "c2g_grad_out",   "c2g_stread_encode",
@@ -264,6 +264,7 @@ typedef struct c2g_cl_level_t
 {
   int w, h;
   void *st; /* 9 coefficients per node (levels >= 1) */
+  void *pw; /* 4 interpolation weights per node (all but the coarsest) */
   void *x, *b, *r;
 } c2g_cl_level_t;
 
@@ -287,6 +288,7 @@ C2G_INLINE void c2g_cl_mg_free(const c2g_cl_backend_t *B, c2g_cl_mg_t *mg)
   for(int l = 0; l < mg->nlev; l++)
   {
     c2g_cl_free(B, &mg->lev[l].st);
+    c2g_cl_free(B, &mg->lev[l].pw);
     c2g_cl_free(B, &mg->lev[l].x);
     c2g_cl_free(B, &mg->lev[l].b);
     c2g_cl_free(B, &mg->lev[l].r);
@@ -330,7 +332,7 @@ C2G_INLINE int c2g_cl_mg_build(const c2g_cl_backend_t *B, c2g_cl_mg_t *mg, const
     /* level 0: x is the preconditioned residual z, b is the PCG residual */
     if((err = c2g_cl_alloc(B, &L->x, ln))) goto fail;
     if(l > 0 && ((err = c2g_cl_alloc(B, &L->b, ln)) || (err = c2g_cl_alloc(B, &L->st, 9 * ln)))) goto fail;
-    if(l < nl - 1 && (err = c2g_cl_alloc(B, &L->r, ln))) goto fail;
+    if(l < nl - 1 && ((err = c2g_cl_alloc(B, &L->r, ln)) || (err = c2g_cl_alloc(B, &L->pw, 4 * ln)))) goto fail;
     lw = (lw + 1) / 2;
     lh = (lh + 1) / 2;
   }
@@ -349,18 +351,21 @@ C2G_INLINE int c2g_cl_mg_build(const c2g_cl_backend_t *B, c2g_cl_mg_t *mg, const
 
   C2G_RUN(B, C2G_K_DIAG0, w, h, C2G_ARG(mg->diag0), C2G_ARG(F->d11), C2G_ARG(F->d12), C2G_ARG(F->d22),
           C2G_ARG(w), C2G_ARG(h), C2G_ARG(mg->alpha), C2G_ARG(mg->tau));
-  if(nl > 1)
+  /* black-box hierarchy: weights of level l (two passes), then the
+   * Galerkin stencils of level l + 1; level 0 reads D, the others their
+   * stencils (the unused buffer argument is any valid buffer) */
+  for(int l = 0; l + 1 < nl; l++)
   {
-    const c2g_cl_level_t *C = &mg->lev[1];
-    C2G_RUN(B, C2G_K_ASSEMBLE1, C->w, C->h, C2G_ARG(C->st), C2G_ARG(F->d11), C2G_ARG(F->d12),
-            C2G_ARG(F->d22), C2G_ARG(w), C2G_ARG(h), C2G_ARG(C->w), C2G_ARG(C->h), C2G_ARG(mg->alpha),
-            C2G_ARG(mg->tau));
-  }
-  for(int l = 2; l < nl; l++)
-  {
-    const c2g_cl_level_t *Fl = &mg->lev[l - 1], *C = &mg->lev[l];
-    C2G_RUN(B, C2G_K_COARSEN, C->w, C->h, C2G_ARG(Fl->st), C2G_ARG(C->st), C2G_ARG(Fl->w), C2G_ARG(Fl->h),
-            C2G_ARG(C->w), C2G_ARG(C->h));
+    const c2g_cl_level_t *L = &mg->lev[l], *C = &mg->lev[l + 1];
+    const int l0 = l == 0;
+    void *st = l0 ? F->d11 : L->st;
+    for(int pass = 0; pass < 2; pass++)
+      C2G_RUN(B, C2G_K_WEIGHTS, L->w, L->h, C2G_ARG(F->d11), C2G_ARG(F->d12), C2G_ARG(F->d22), C2G_ARG(st),
+              C2G_ARG(L->pw), C2G_ARG(L->w), C2G_ARG(L->h), C2G_ARG(mg->alpha), C2G_ARG(mg->tau), C2G_ARG(l0),
+              C2G_ARG(pass));
+    C2G_RUN(B, C2G_K_RAP, C->w, C->h, C2G_ARG(F->d11), C2G_ARG(F->d12), C2G_ARG(F->d22), C2G_ARG(st),
+            C2G_ARG(L->pw), C2G_ARG(C->st), C2G_ARG(L->w), C2G_ARG(L->h), C2G_ARG(C->w), C2G_ARG(C->h),
+            C2G_ARG(mg->alpha), C2G_ARG(mg->tau), C2G_ARG(l0));
   }
   return 0;
 fail:
@@ -449,11 +454,11 @@ C2G_INLINE int c2g_cl_vcycle(const c2g_cl_backend_t *B, c2g_cl_mg_t *mg, const i
             C2G_ARG(L->w), C2G_ARG(L->h));
   {
     c2g_cl_level_t *C = &mg->lev[l + 1];
-    C2G_RUN(B, C2G_K_RESTRICT, C->w, C->h, C2G_ARG(L->r), C2G_ARG(C->b), C2G_ARG(L->w), C2G_ARG(L->h),
-            C2G_ARG(C->w), C2G_ARG(C->h));
+    C2G_RUN(B, C2G_K_RESTRICT, C->w, C->h, C2G_ARG(L->r), C2G_ARG(L->pw), C2G_ARG(C->b), C2G_ARG(L->w),
+            C2G_ARG(L->h), C2G_ARG(C->w), C2G_ARG(C->h));
     if((err = c2g_cl_vcycle(B, mg, l + 1, NULL))) goto fail;
-    C2G_RUN(B, C2G_K_PROLONG, L->w, L->h, C2G_ARG(C->x), C2G_ARG(L->x), C2G_ARG(L->w), C2G_ARG(L->h),
-            C2G_ARG(C->w));
+    C2G_RUN(B, C2G_K_PROLONG, L->w, L->h, C2G_ARG(C->x), C2G_ARG(L->pw), C2G_ARG(L->x), C2G_ARG(L->w),
+            C2G_ARG(L->h), C2G_ARG(C->w), C2G_ARG(C->h));
   }
   for(int s = 0; s < 2; s++)
     if((err = c2g_cl_smooth(B, mg, l, b, 1))) goto fail;

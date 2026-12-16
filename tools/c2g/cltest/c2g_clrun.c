@@ -11,7 +11,8 @@
  *   stage dumps write the same header followed by float32 planes:
  *     gfields  c0 vx vy d11 d12 d22 b
  *     gop      (I + tau G^T D G) x, then dot(x, x) and dot(x, Ax)
- *     gmg      level-0 diagonal, then the 9-coefficient stencils of levels 1..
+ *     gmg      level-0 diagonal, the 9-coefficient stencils of levels 1.., then the
+ *              4 interpolation weights per node of levels 0..nlev-2
  *     gvcycle  one V-cycle applied to a fixed right-hand side
  *     senv     STRESS-AD envelopes E_max R G B, E_min R G B
  *     stensor  STRESS-AD diffusion tensor d11 d12 d22
@@ -184,6 +185,7 @@ static size_t mg_count(int W, int H)
   int lw = W, lh = H, nl = 1;
   while(nl < C2G_MG_MAX_LEVELS && lw > 8 && lh > 8)
   {
+    c += (size_t)4 * lw * lh;
     lw = (lw + 1) / 2;
     lh = (lh + 1) / 2;
     c += (size_t)9 * lw * lh;
@@ -233,6 +235,12 @@ static size_t cpu_stage(const char *method, const float *in, float *out, int W, 
         {
           const size_t ln = (size_t)9 * mg.lev[l].w * mg.lev[l].h;
           memcpy(out + count, mg.lev[l].st, sizeof(float) * ln);
+          count += ln;
+        }
+        for(int l = 0; l + 1 < mg.nlev; l++)
+        {
+          const size_t ln = (size_t)4 * mg.lev[l].w * mg.lev[l].h;
+          memcpy(out + count, mg.lev[l].pw, sizeof(float) * ln);
           count += ln;
         }
       }
@@ -403,6 +411,12 @@ static size_t cl_stage(const c2g_cl_backend_t *B, cl_mem dev_in, const char *met
       CK(B->read(B->ctx, mg.lev[l].st, out + count, sizeof(float) * ln));
       count += ln;
     }
+    for(int l = 0; l + 1 < mg.nlev; l++)
+    {
+      const size_t ln = (size_t)4 * mg.lev[l].w * mg.lev[l].h;
+      CK(B->read(B->ctx, mg.lev[l].pw, out + count, sizeof(float) * ln));
+      count += ln;
+    }
   }
   else
   {
@@ -453,7 +467,9 @@ static size_t cl_run(const char *platform, const char *method, const float *in, 
   CK(err);
   const char *vendor = strstr(platform, "NVIDIA") ? "NVIDIA" : "UNKNOWN";
   char options[512];
-  snprintf(options, sizeof(options), "-w -D%s=1 -I%s", vendor, C2G_KERNEL_DIR);
+  /* C2G_CL_OPTIONS: extra build options (diagnostics) */
+  const char *extra = getenv("C2G_CL_OPTIONS");
+  snprintf(options, sizeof(options), "-w -D%s=1 -I%s %s", vendor, C2G_KERNEL_DIR, extra ? extra : "");
   if(clBuildProgram(prog, 1, &dev, options, NULL, NULL) != CL_SUCCESS)
   {
     char log[16384];

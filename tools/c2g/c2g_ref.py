@@ -279,3 +279,98 @@ def gradient_explicit(rgb_lin, nit, dt=0.25, **kw):
         c += dt * _div_bwd(d11 * gx + d12 * gy, d12 * gx + d22 * gy)
         np.clip(c, 0.0, 1.0, out=c)
     return y_from_lstar(100.0 * c)
+
+
+# --------------------------------------------------------------- STRESS-AD
+# STREAD envelopes (Sagvold, Farup & Pedersen 2023): per channel of the
+# encoded RGB u0, dE/dt = div(D grad E) - lambda (E - u0), E_max >= u0,
+# E_min <= u0 after every step, cut to [0, 1] without crossing u0. D from
+# the structure tensor of u0 (summed over channels), d = 1/(1 + kappa l^2).
+# Gray: STRESS's c2g step on the envelopes (GEGL c2g.c).
+
+def _centred(u):
+    """Centred differences with replicated borders (Neumann)."""
+    p = np.pad(u, [(0, 0)] * (u.ndim - 2) + [(1, 1), (1, 1)], mode="edge")
+    return 0.5 * (p[..., 1:-1, 2:] - p[..., 1:-1, :-2]), 0.5 * (p[..., 2:, 1:-1] - p[..., :-2, 1:-1])
+
+
+def stread_tensor(u, centred=False, s2=1.0, kappa=1e4, diffusion=0):
+    gx, gy = _centred(u) if centred else _grad_fwd(u)
+    s11, s12, s22 = (gx * gx).sum(0), (gx * gy).sum(0), (gy * gy).sum(0)
+    if diffusion:
+        return np.ones_like(s11), np.zeros_like(s11), np.ones_like(s11)
+    disc = np.sqrt((s11 - s22) ** 2 + 4 * s12 * s12)
+    l1 = np.maximum(0.5 * (s11 + s22 + disc), 0.0)
+    l2 = np.maximum(0.5 * (s11 + s22 - disc), 0.0)
+    th = 0.5 * np.arctan2(2 * s12, s11 - s22)
+    ex, ey = np.cos(th), np.sin(th)
+    da = 1.0 / (1.0 + kappa * (l1 * s2) ** 2)
+    db = 1.0 / (1.0 + kappa * (l2 * s2) ** 2)
+    return da * ex * ex + db * ey * ey, (da - db) * ex * ey, da * ey * ey + db * ex * ex
+
+
+def stread_project(e, u, is_max):
+    if is_max:
+        return np.clip(e, u, np.maximum(1.0, u))
+    return np.clip(e, np.minimum(0.0, u), u)
+
+
+def _fwd_matrix(h, w):
+    import scipy.sparse as sp
+    n = h * w
+    idx = np.arange(n).reshape(h, w)
+    i0, i1 = idx[:, :-1].ravel(), idx[:, 1:].ravel()
+    gx = sp.csr_matrix((np.r_[-np.ones(i0.size), np.ones(i0.size)],
+                        (np.r_[i0, i0], np.r_[i0, i1])), shape=(n, n))
+    j0, j1 = idx[:-1, :].ravel(), idx[1:, :].ravel()
+    gy = sp.csr_matrix((np.r_[-np.ones(j0.size), np.ones(j0.size)],
+                        (np.r_[j0, j0], np.r_[j0, j1])), shape=(n, n))
+    return gx, gy
+
+
+def stress_gray(u, emax, emin, enhance=False, encoding="perceptual"):
+    a = u - emin if enhance else u
+    nom = np.sqrt((a * a).sum(0))
+    den = np.sqrt(((u - emax) ** 2).sum(0))
+    s = nom + den
+    r = np.where(s > 0, nom / np.where(s > 0, s, 1.0), 0.5)
+    return srgb_eotf(r) if encoding == "perceptual" else r
+
+
+def stread(rgb_lin, radius=300.0, attachment=0.125, steps=4, kappa=1e4, scale=1.0, enhance=False,
+           encoding="perceptual", init="bounds", diffusion=0, solver="implicit", nit=500, dt=0.25,
+           lam=0.001):
+    """Returns (gray linear, envelopes (6, h, w): E_max R,G,B then E_min R,G,B)."""
+    import scipy.sparse as sp
+    import scipy.sparse.linalg as spl
+    u = np.moveaxis(rgb_lin[..., :3], -1, 0).astype(np.float64)
+    if encoding == "perceptual":
+        u = srgb_oetf(u)
+    h, w = u.shape[1:]
+    explicit = solver == "explicit"
+    d11, d12, d22 = stread_tensor(u, centred=explicit, s2=1.0 if explicit else scale * scale, kappa=kappa,
+                                  diffusion=diffusion)
+    if not explicit:
+        T = 0.5 * (radius * scale) ** 2
+        tau, a = T / steps, attachment / steps
+        gx, gy = _fwd_matrix(h, w)
+        D11, D12, D22 = (sp.diags(d.ravel()) for d in (d11, d12, d22))
+        A = ((1 + a) * sp.identity(h * w) + tau * (gx.T @ (D11 @ gx + D12 @ gy)
+                                                   + gy.T @ (D12 @ gx + D22 @ gy))).tocsc()
+        solve = spl.factorized(A)
+    env = np.empty((6, h, w))
+    for is_max in (1, 0):
+        for c in range(3):
+            uc = u[c]
+            e = uc.copy() if init == "image" else stread_project(np.full_like(uc, float(is_max)), uc, is_max)
+            if explicit:
+                for _ in range(nit):
+                    gxe, gye = _centred(e)
+                    qx, qy = d11 * gxe + d12 * gye, d12 * gxe + d22 * gye
+                    div = _centred(qx)[0] + _centred(qy)[1]
+                    e = stread_project(e + dt * (div - lam * (e - uc)), uc, is_max)
+            else:
+                for _ in range(steps):
+                    e = stread_project(solve((e + a * uc).ravel()).reshape(h, w), uc, is_max)
+            env[(0 if is_max else 3) + c] = e
+    return stress_gray(u, env[:3], env[3:], enhance, encoding), env

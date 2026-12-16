@@ -1843,3 +1843,294 @@ C2G_INLINE int c2g_gradient(const float *rgb, float *gray, const c2g_roi_t roi, 
   c2g_gradient_fields_free(&f);
   return 0;
 }
+
+/* ------------------------------------------------------------------------ */
+/* STRESS-AD: STRESS with envelopes from constrained linear anisotropic     */
+/* diffusion (STREAD), Sagvold, Farup & Pedersen, "Spatio-Temporal Retinex- */
+/* Inspired Envelopes with Anisotropic Diffusion", JIST 67(6) 060407, 2023,  */
+/* and Sagvold's NTNU master's thesis (2023).                               */
+/*                                                                          */
+/* Per channel of the encoded RGB u0 (encoding as STRESS):                  */
+/*   dE/dt = div(D grad E) - lambda (E - u0),  E_max >= u0, E_min <= u0      */
+/* (paper Eqs. 8-9), D = E diag(d(l+), d(l-)) E^T from the Di Zenzo          */
+/* structure tensor of u0, d = 1/(1 + kappa l^2) (Eq. 6), kappa = 1e4. After */
+/* every step the envelope is projected onto its constraint and cut to      */
+/* [0,1] (thesis Sec. 3.1); for scene-referred values the cut never moves   */
+/* an envelope across u0: E_max in [u0, max(1,u0)], E_min in [min(0,u0),u0]. */
+/* Start: E_max = 1, E_min = 0 (thesis: "from the top/bottom"; paper Fig. 4) */
+/* or u0 (init = image). Gray: STRESS's step (c2g__stress_gray) on the      */
+/* envelopes; the paper uses the envelopes for enhancement, not gray.       */
+/*                                                                          */
+/* implicit (default): `steps` backward-Euler steps over T = radius^2 / 2    */
+/*   (full-res px, like the gradient method), each                          */
+/*   ((1 + tau lambda) I + tau G^T D G) E' = E + tau lambda u0, solved by the */
+/*   gradient method's PCG + multigrid (forward differences), then          */
+/*   projected. lambda = attachment / T, so attachment = lambda T is the     */
+/*   dimensionless strength of the data term and the result does not depend */
+/*   on the buffer scale. Eigenvalues per full-res pixel.                    */
+/* explicit (reference, buffer pixels, no scaling): the paper's scheme,      */
+/*   `nit` Euler steps of dt with lambda = `lambda`, centred differences     */
+/*   with replicated borders (Neumann) for the tensor and the diffusion.     */
+/*   The paper does not state dt.                                           */
+/* ------------------------------------------------------------------------ */
+
+enum { C2G_STREAD_IMPLICIT = 0, C2G_STREAD_EXPLICIT = 1 };
+enum { C2G_STREAD_INIT_BOUNDS = 0, C2G_STREAD_INIT_IMAGE = 1 };
+
+typedef struct c2g_stread_params_t
+{
+  float radius;      /* full-res px (300): T = radius^2 / 2 */
+  float attachment;  /* lambda T (0.125 = paper's lambda N dt, N = 500, dt = 0.25 assumed) */
+  int steps;         /* implicit steps (4) */
+  float kappa;       /* (1e4) */
+  float sigma;       /* Gaussian smoothing of u0 for the tensor, full-res px (0) */
+  int diffusion;     /* 0 anisotropic, 1 isotropic (D = I) */
+  int enhance_shadows;
+  int encoding;      /* 0 linear, 1 perceptual (1) */
+  int init;          /* C2G_STREAD_INIT_* */
+  int solver;        /* C2G_STREAD_* */
+  int nit;           /* explicit: iterations (500) */
+  float dt;          /* explicit: time step (0.25) */
+  float lambda;      /* explicit: data attachment per unit time (0.001) */
+  int max_iter;      /* PCG iterations per solve (200) */
+  float tol;         /* PCG relative residual (1e-5) */
+  int stride;
+  /* outputs */
+  int iterations;    /* total PCG iterations */
+  double residual;   /* worst final relative residual */
+} c2g_stread_params_t;
+
+C2G_INLINE void c2g_stread_params_init(c2g_stread_params_t *p)
+{
+  memset(p, 0, sizeof(*p));
+  p->radius = 300.0f;
+  p->attachment = 0.125f;
+  p->steps = 4;
+  p->kappa = 1e4f;
+  p->sigma = 0.0f;
+  p->encoding = 1;
+  p->init = C2G_STREAD_INIT_BOUNDS;
+  p->solver = C2G_STREAD_IMPLICIT;
+  p->nit = 500;
+  p->dt = 0.25f;
+  p->lambda = 0.001f;
+  p->max_iter = 200;
+  p->tol = 1e-5f;
+  p->stride = 3;
+}
+
+/* projection onto the envelope constraint plus the conditional [0,1] cut */
+C2G_INLINE float c2g__stread_project(const float e, const float u, const int is_max)
+{
+  if(is_max)
+  {
+    const float hi = u > 1.0f ? u : 1.0f;
+    return e < u ? u : e > hi ? hi : e;
+  }
+  const float lo = u < 0.0f ? u : 0.0f;
+  return e > u ? u : e < lo ? lo : e;
+}
+
+/* index clamp for replicated borders */
+C2G_INLINE int c2g__clampi(const int v, const int lo, const int hi)
+{
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* D from the structure tensor of n_ch planes (forward differences, as the
+ * operator G; centred = 1: centred differences with replicated borders) */
+C2G_INLINE void c2g__stread_tensor(const float *u, const int nch, const int w, const int h, const int centred,
+                                   const float s2, const float kappa, const int iso, float *d11, float *d12,
+                                   float *d22)
+{
+  const size_t n = (size_t)w * h;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+    {
+      const size_t k = (size_t)j * w + i;
+      float s11 = 0.0f, s12 = 0.0f, s22 = 0.0f;
+      for(int c = 0; c < nch; c++)
+      {
+        const float *uc = u + c * n;
+        float dx, dy;
+        if(centred)
+        {
+          dx = 0.5f * (uc[(size_t)j * w + c2g__clampi(i + 1, 0, w - 1)] - uc[(size_t)j * w + c2g__clampi(i - 1, 0, w - 1)]);
+          dy = 0.5f * (uc[(size_t)c2g__clampi(j + 1, 0, h - 1) * w + i] - uc[(size_t)c2g__clampi(j - 1, 0, h - 1) * w + i]);
+        }
+        else
+        {
+          dx = i + 1 < w ? uc[k + 1] - uc[k] : 0.0f;
+          dy = j + 1 < h ? uc[k + w] - uc[k] : 0.0f;
+        }
+        s11 += dx * dx;
+        s12 += dx * dy;
+        s22 += dy * dy;
+      }
+      float l1, l2, e1x, e1y;
+      c2g__tensor_eig(s11, s12, s22, &l1, &l2, &e1x, &e1y);
+      c2g__diffusion_tensor(l1, l2, e1x, e1y, s2, kappa, 1, iso, &d11[k], &d12[k], &d22[k]);
+    }
+}
+
+/* explicit reference step: e += dt (div(D grad e) - lambda (e - u)), centred
+ * differences, replicated borders; q: 2 n scratch */
+C2G_INLINE void c2g__stread_explicit_step(float *e, const float *u, const float *d11, const float *d12,
+                                          const float *d22, const int w, const int h, const float dt,
+                                          const float lambda, float *qx, float *qy)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+    {
+      const size_t k = (size_t)j * w + i;
+      const float gx = 0.5f * (e[(size_t)j * w + c2g__clampi(i + 1, 0, w - 1)] - e[(size_t)j * w + c2g__clampi(i - 1, 0, w - 1)]);
+      const float gy = 0.5f * (e[(size_t)c2g__clampi(j + 1, 0, h - 1) * w + i] - e[(size_t)c2g__clampi(j - 1, 0, h - 1) * w + i]);
+      qx[k] = d11[k] * gx + d12[k] * gy;
+      qy[k] = d12[k] * gx + d22[k] * gy;
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+    {
+      const size_t k = (size_t)j * w + i;
+      const float div = 0.5f * (qx[(size_t)j * w + c2g__clampi(i + 1, 0, w - 1)] - qx[(size_t)j * w + c2g__clampi(i - 1, 0, w - 1)])
+                        + 0.5f * (qy[(size_t)c2g__clampi(j + 1, 0, h - 1) * w + i] - qy[(size_t)c2g__clampi(j - 1, 0, h - 1) * w + i]);
+      e[k] += dt * (div - lambda * (e[k] - u[k]));
+    }
+}
+
+/* gray (linear) from a strided RGB buffer covering the whole image; env
+ * (optional, 6 w h floats) receives E_max of R, G, B then E_min of R, G, B.
+ * Returns 0, or 1 when out of memory. */
+C2G_INLINE int c2g_stread(const float *rgb, float *gray, const c2g_roi_t roi, c2g_stread_params_t *p, float *env)
+{
+  const int w = roi.width, h = roi.height, stride = p->stride > 0 ? p->stride : 3;
+  const size_t n = (size_t)w * h;
+  const float scale = roi.scale > 0.0f ? roi.scale : 1.0f;
+  const int explicit_ = p->solver == C2G_STREAD_EXPLICIT;
+  float *u = (float *)malloc(sizeof(float) * 3 * n);
+  float *d11 = (float *)malloc(sizeof(float) * n), *d12 = (float *)malloc(sizeof(float) * n);
+  float *d22 = (float *)malloc(sizeof(float) * n), *e = (float *)malloc(sizeof(float) * n);
+  float *t = (float *)malloc(sizeof(float) * 2 * n), *nom = (float *)calloc(n, sizeof(float));
+  float *den = (float *)calloc(n, sizeof(float));
+  if(!u || !d11 || !d12 || !d22 || !e || !t || !nom || !den)
+  {
+    free(u); free(d11); free(d12); free(d22); free(e); free(t); free(nom); free(den);
+    return 1;
+  }
+  p->iterations = 0;
+  p->residual = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < n; k++)
+    for(int c = 0; c < 3; c++) u[c * n + k] = c2g_encode(p->encoding, rgb[k * stride + c]);
+
+  /* diffusion tensor, from u0 (optionally smoothed) */
+  {
+    const float sigma_px = p->sigma * (explicit_ ? 1.0f : scale);
+    const float *src = u;
+    float *sm = NULL;
+    if(sigma_px > 0.1f)
+    {
+      sm = (float *)malloc(sizeof(float) * 3 * n);
+      if(sm)
+      {
+        for(int c = 0; c < 3; c++) c2g__gauss_blur(u + c * n, sm + c * n, w, h, sigma_px);
+        src = sm;
+      }
+    }
+    c2g__stread_tensor(src, 3, w, h, explicit_, explicit_ ? 1.0f : scale * scale, p->kappa, p->diffusion, d11,
+                       d12, d22);
+    free(sm);
+  }
+
+  c2g__mg_t mg;
+  memset(&mg, 0, sizeof(mg));
+  float tau = 0.0f, a_step = 0.0f;
+  const int steps = p->steps > 0 ? p->steps : 1;
+  if(!explicit_)
+  {
+    /* T and lambda at buffer scale: tau lambda = attachment / steps */
+    const double rb = (double)p->radius * scale;
+    const double T = 0.5 * rb * rb;
+    tau = (float)(T / steps);
+    a_step = T > 0.0 ? p->attachment / steps : 0.0f;
+    if(T > 0.0)
+    {
+      const c2g__op_t op = { d11, d12, d22, w, h, 1.0f + a_step, tau };
+      c2g__mg_build(&mg, &op);
+    }
+  }
+
+  /* the six envelopes are independent: each runs all its steps in turn */
+  for(int is_max = 1; is_max >= 0; is_max--)
+    for(int c = 0; c < 3; c++)
+    {
+      const float *uc = u + c * n;
+      for(size_t k = 0; k < n; k++)
+        e[k] = p->init == C2G_STREAD_INIT_IMAGE ? uc[k] : c2g__stread_project(is_max ? 1.0f : 0.0f, uc[k], is_max);
+      if(explicit_)
+      {
+        for(int it = 0; it < p->nit; it++)
+        {
+          c2g__stread_explicit_step(e, uc, d11, d12, d22, w, h, p->dt, p->lambda, t, t + n);
+          for(size_t k = 0; k < n; k++) e[k] = c2g__stread_project(e[k], uc[k], is_max);
+        }
+      }
+      else if(mg.nlev > 0)
+      {
+        for(int s = 0; s < steps; s++)
+        {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+          for(size_t k = 0; k < n; k++) t[k] = e[k] + a_step * uc[k];
+          int it = 0;
+          double res = 0.0;
+          c2g__pcg_run(&mg, t, e, p->max_iter, p->tol, &it, &res);
+          p->iterations += it;
+          if(res > p->residual) p->residual = res;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+          for(size_t k = 0; k < n; k++) e[k] = c2g__stread_project(e[k], uc[k], is_max);
+        }
+      }
+      if(env) memcpy(env + ((is_max ? 0 : 3) + c) * n, e, sizeof(float) * n);
+      /* accumulate the squared terms of c2g__stress_gray */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for(size_t k = 0; k < n; k++)
+      {
+        if(is_max)
+          den[k] += (uc[k] - e[k]) * (uc[k] - e[k]);
+        else
+        {
+          const float a = p->enhance_shadows ? uc[k] - e[k] : uc[k];
+          nom[k] += a * a;
+        }
+      }
+    }
+  c2g__mg_free(&mg);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for(size_t k = 0; k < n; k++)
+  {
+    const float nm = sqrtf(nom[k]), dn = sqrtf(den[k]);
+    const float sum = nm + dn;
+    gray[k] = c2g_decode(p->encoding, sum > 0.0f ? nm / sum : 0.5f);
+  }
+  free(u); free(d11); free(d12); free(d22); free(e); free(t); free(nom); free(den);
+  return 0;
+}

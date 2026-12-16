@@ -971,6 +971,170 @@ static void test_gradient_scale_and_determinism(void)
   free(small); free(img_small); free(full_small); free(again); free(full); free(img);
 }
 
+/* ---------------------------------------------------------------- STRESS-AD */
+
+static c2g_stread_params_t stread_defaults(int stride)
+{
+  c2g_stread_params_t p;
+  c2g_stread_params_init(&p);
+  p.stride = stride;
+  return p;
+}
+
+static void test_stread_defaults(void)
+{
+  c2g_stread_params_t p = stread_defaults(3);
+  CHECK_NEAR(p.radius, 300.0, 0.0);
+  CHECK_NEAR(p.attachment, 0.125, 1e-9);
+  CHECK(p.steps == 4);
+  CHECK_NEAR(p.kappa, 1e4, 0.0);
+  CHECK_NEAR(p.sigma, 0.0, 0.0);
+  CHECK(p.init == C2G_STREAD_INIT_BOUNDS);
+  CHECK(p.solver == C2G_STREAD_IMPLICIT);
+  CHECK(p.encoding == 1);
+}
+
+/* envelopes enclose the (encoded) signal and respect the conditional [0,1] cut */
+static void test_stread_constraints(void)
+{
+  const int w = 96, h = 64, stride = 3, n = w * h;
+  float *img = make_texture_bs(w, h, stride, 16);
+  /* some scene-referred values above 1 */
+  for(int k = 0; k < n; k += 7) img[3 * k] = 1.6f;
+  for(int es = 0; es < 2; es++)
+    for(int init = 0; init < 2; init++)
+    {
+      c2g_stread_params_t p = stread_defaults(stride);
+      p.radius = 40.0f;
+      p.enhance_shadows = es;
+      p.init = init;
+      float *g = malloc(sizeof(float) * n), *env = malloc(sizeof(float) * 6 * n);
+      CHECK(c2g_stread(img, g, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p, env) == 0);
+      int bad = 0;
+      for(int c = 0; c < 3; c++)
+        for(int k = 0; k < n; k++)
+        {
+          const float u = c2g_encode(p.encoding, img[3 * k + c]);
+          const float emax = env[c * n + k], emin = env[(3 + c) * n + k];
+          bad += !(emax >= u && emax <= fmaxf(1.0f, u));
+          bad += !(emin <= u && emin >= fminf(0.0f, u));
+        }
+      CHECK(bad == 0);
+      for(int k = 0; k < n; k++) CHECK(isfinite(g[k]));
+      CHECK(p.residual <= p.tol);
+      free(env);
+      free(g);
+    }
+  free(img);
+}
+
+static void test_stread_uniform(void)
+{
+  const int w = 50, h = 40, stride = 3, n = w * h;
+  float *img = malloc(sizeof(float) * stride * n);
+  for(int k = 0; k < n; k++) { img[3 * k] = 0.6f; img[3 * k + 1] = 0.3f; img[3 * k + 2] = 0.1f; }
+  float *g = malloc(sizeof(float) * n);
+  for(int es = 0; es < 2; es++)
+  {
+    c2g_stread_params_t p = stread_defaults(stride);
+    p.radius = 30.0f;
+    p.enhance_shadows = es;
+    c2g_stread(img, g, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p, NULL);
+    float mn = g[0], mx = g[0];
+    for(int k = 0; k < n; k++) { mn = fminf(mn, g[k]); mx = fmaxf(mx, g[k]); }
+    CHECK(mx - mn < 1e-5f);
+  }
+  free(g);
+  free(img);
+}
+
+static void test_stread_gray_ramp(void)
+{
+  const int w = 256, h = 32, stride = 3;
+  float *img = make_gray_ramp(w, h, stride);
+  c2g_stread_params_t p = stread_defaults(stride);
+  p.radius = 100.0f;
+  float *g = malloc(sizeof(float) * w * h);
+  c2g_stread(img, g, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p, NULL);
+  float col[256], in[256];
+  for(int x = 0; x < w; x++)
+  {
+    double s = 0.0;
+    for(int y = 0; y < h; y++) s += g[y * w + x];
+    col[x] = (float)(s / h);
+    in[x] = img[stride * x];
+  }
+  long conc = 0, disc = 0;
+  for(int a = 0; a < w; a++)
+    for(int b = a + 1; b < w; b++)
+    {
+      const float s2 = (col[b] - col[a]) * (in[b] - in[a]);
+      conc += s2 > 0.0f;
+      disc += s2 < 0.0f;
+    }
+  const double tau = (double)(conc - disc) / (conc + disc);
+  printf("  stread gray ramp Kendall tau %.4f\n", tau);
+  CHECK(tau > 0.99);
+  for(int k = 0; k < w * h; k++) CHECK(g[k] >= 0.0f && g[k] <= 1.0f);
+  free(g);
+  free(img);
+}
+
+/* the method is noise-free: a smooth input gives a smooth output, unlike
+ * STRESS; and it is deterministic */
+static void test_stread_smooth_and_deterministic(void)
+{
+  const int w = 128, h = 96, stride = 3, n = w * h;
+  float *img = malloc(sizeof(float) * stride * n);
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+    {
+      const int k = y * w + x;
+      img[3 * k] = 0.2f + 0.6f * x / (w - 1);
+      img[3 * k + 1] = 0.5f;
+      img[3 * k + 2] = 0.2f + 0.6f * y / (h - 1);
+    }
+  c2g_stread_params_t p = stread_defaults(stride);
+  p.radius = 50.0f;
+  float *a = malloc(sizeof(float) * n), *b = malloc(sizeof(float) * n);
+  c2g_stread(img, a, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p, NULL);
+  c2g_stread(img, b, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p, NULL);
+  CHECK(memcmp(a, b, sizeof(float) * n) == 0);
+  /* second differences stay small (no speckle) */
+  double lap = 0.0;
+  int cnt = 0;
+  for(int y = 1; y < h - 1; y++)
+    for(int x = 1; x < w - 1; x++, cnt++)
+    {
+      const int k = y * w + x;
+      lap += fabs(4 * a[k] - a[k - 1] - a[k + 1] - a[k - w] - a[k + w]);
+    }
+  lap /= cnt;
+  printf("  stread smooth-input mean |laplacian| %.2e\n", lap);
+  CHECK(lap < 1e-3);
+  free(b); free(a); free(img);
+}
+
+static void test_stread_scale(void)
+{
+  const int w = 256, h = 256, stride = 4, f = 4;
+  float *img = make_texture_bs(w, h, stride, 16);
+  c2g_stread_params_t p = stread_defaults(stride);
+  p.radius = 60.0f;
+  float *full = malloc(sizeof(float) * w * h);
+  c2g_stread(img, full, (c2g_roi_t){ w, h, 0.0f, 0.0f, 1.0f }, &p, NULL);
+  float *full_small = box_down(full, w, h, 1, f), *img_small = box_down(img, w, h, stride, f);
+  float *small = malloc(sizeof(float) * (w / f) * (h / f));
+  c2g_stread(img_small, small, (c2g_roi_t){ w / f, h / f, 0.0f, 0.0f, 1.0f / f }, &p, NULL);
+  double mad = 0.0;
+  for(int k = 0; k < (w / f) * (h / f); k++)
+    mad += fabs(c2g_lstar_from_y(full_small[k]) - c2g_lstar_from_y(small[k])) / 100.0;
+  mad /= (w / f) * (h / f);
+  printf("  stread full vs 1/4 MAD (L*/100) %.4f\n", mad);
+  CHECK(mad < 0.015);
+  free(small); free(img_small); free(full_small); free(full); free(img);
+}
+
 int main(void)
 {
   RUN(test_srgb_transfer);
@@ -1008,6 +1172,12 @@ int main(void)
   RUN(test_solver_shifted);
   RUN(test_gradient_radius_zero_is_lstar);
   RUN(test_gradient_neutral_identity);
+  RUN(test_stread_defaults);
+  RUN(test_stread_constraints);
+  RUN(test_stread_uniform);
+  RUN(test_stread_gray_ramp);
+  RUN(test_stread_smooth_and_deterministic);
+  RUN(test_stread_scale);
   RUN(test_gradient_uniform);
   RUN(test_gradient_isoluminant_and_mean);
   RUN(test_gradient_scale_and_determinism);

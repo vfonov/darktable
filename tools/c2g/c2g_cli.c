@@ -130,7 +130,7 @@ static const float rec2020_to_xyz_d50[3][3] = { { 0.6734241f, 0.1656411f, 0.1251
 static void usage(void)
 {
   fprintf(stderr,
-          "usage: c2g_cli --method none|luminance|global|gcs|poly|stress|gradient [options] in.tif out.tif\n"
+          "usage: c2g_cli --method none|luminance|global|gcs|poly|stress|gradient|stread [options] in.tif out.tif\n"
           "  global (= rtcpd): Lu/Xu/Jia real-time bimodal energy; gcs: GcsDecolor2\n"
           "  poly: 9-term polynomial model as in OpenCV cv::decolor (min-max normalised)\n"
           "  --strength S         blend luminance (0) -> method (1), default 1\n"
@@ -149,6 +149,13 @@ static void usage(void)
           "          --steps N (4) --metric lab|din99 (din99) --magnitude eq2|eq3 (eq2)\n"
           "          --diffusion aniso|iso --kappa K (1e4) --dform code|paper (code)\n"
           "          --solver implicit|steady|explicit --max-iter N (200) --tol T (1e-5) --dt T (0.25)\n"
+          "  stread (STRESS-AD: STRESS envelopes by constrained anisotropic diffusion):\n"
+          "          --radius R (300, full-res px: T = R^2/2) --attachment A (0.125 = lambda T)\n"
+          "          --steps N (4) --kappa K (1e4) --sigma S (0, full-res px) --diffusion aniso|iso\n"
+          "          --enhance-shadows --init bounds|image (bounds: E_max = 1, E_min = 0)\n"
+          "          --solver implicit|explicit; explicit (paper scheme, buffer px): --nit N (500)\n"
+          "          --dt T (0.25) --lambda L (0.001); --dump-envelopes F (raw float32, 6 planes:\n"
+          "          E_max R,G,B then E_min R,G,B)\n"
           "  --out16              write 16-bit sRGB-encoded instead of float linear\n"
           "  --time               print time_ms=<processing time>\n");
 }
@@ -166,6 +173,10 @@ int main(int argc, char **argv)
   c2g_stress_params_init(&sp);
   c2g_gradient_params_t gp;
   c2g_gradient_params_init(&gp, c2g_srgb_to_xyz_d65);
+  c2g_stread_params_t tp;
+  c2g_stread_params_init(&tp);
+  int sigma_set = 0;
+  const char *dump_env = NULL;
 
   for(int i = 1; i < argc; i++)
   {
@@ -204,7 +215,18 @@ int main(int argc, char **argv)
     else if(!strcmp(a, "--iterations")) sp.iterations = atoi(NEXT());
     else if(!strcmp(a, "--enhance-shadows")) sp.enhance_shadows = 1;
     else if(!strcmp(a, "--grad-strength")) gp.strength = strtof(NEXT(), NULL);
-    else if(!strcmp(a, "--sigma")) gp.sigma = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--sigma")) gp.sigma = strtof(NEXT(), NULL), sigma_set = 1;
+    else if(!strcmp(a, "--attachment")) tp.attachment = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--nit")) tp.nit = atoi(NEXT());
+    else if(!strcmp(a, "--lambda")) tp.lambda = strtof(NEXT(), NULL);
+    else if(!strcmp(a, "--dump-envelopes")) dump_env = NEXT();
+    else if(!strcmp(a, "--init"))
+    {
+      const char *v = NEXT();
+      if(!strcmp(v, "bounds")) tp.init = C2G_STREAD_INIT_BOUNDS;
+      else if(!strcmp(v, "image")) tp.init = C2G_STREAD_INIT_IMAGE;
+      else die("unknown init", v);
+    }
     else if(!strcmp(a, "--grad-radius")) gp.radius = strtof(NEXT(), NULL);
     else if(!strcmp(a, "--steps")) gp.steps = atoi(NEXT());
     else if(!strcmp(a, "--metric"))
@@ -319,6 +341,34 @@ int main(int argc, char **argv)
     if(c2g_gradient(img.rgb, gray, roi, &gp)) die("out of memory", method);
     c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
     printf("pcg_iterations=%d residual=%.3g\n", gp.iterations, gp.residual);
+  }
+  else if(!strcmp(method, "stread"))
+  {
+    if(gp.solver == C2G_SOLVER_STEADY) die("stread has no steady solver", "--solver steady");
+    tp.radius = sp.radius;
+    tp.enhance_shadows = sp.enhance_shadows;
+    tp.encoding = encoding;
+    tp.steps = gp.steps;
+    tp.kappa = gp.kappa;
+    tp.diffusion = gp.diffusion;
+    tp.max_iter = gp.max_iter;
+    tp.tol = gp.tol;
+    tp.dt = gp.dt;
+    if(sigma_set) tp.sigma = gp.sigma;
+    tp.solver = gp.solver == C2G_SOLVER_EXPLICIT ? C2G_STREAD_EXPLICIT : C2G_STREAD_IMPLICIT;
+    tp.stride = 3;
+    float *env = dump_env ? malloc(sizeof(float) * 6 * npix) : NULL;
+    const c2g_roi_t roi = { img.width, img.height, x0, y0, scale };
+    if(c2g_stread(img.rgb, gray, roi, &tp, env)) die("out of memory", method);
+    c2g_output_gray(img.rgb, 3, npix, gray, Y, strength);
+    printf("pcg_iterations=%d residual=%.3g\n", tp.iterations, tp.residual);
+    if(env)
+    {
+      FILE *f = fopen(dump_env, "wb");
+      if(!f || fwrite(env, sizeof(float), 6 * npix, f) != 6 * npix) die("cannot write", dump_env);
+      fclose(f);
+      free(env);
+    }
   }
   else
     die("unknown method", method);

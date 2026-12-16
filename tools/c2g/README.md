@@ -157,6 +157,8 @@ GEGL reseeds its RNG on each run, so two GEGL runs are compared to give the nois
 
 In all 15 cases of the report, corr(port, GEGL) ≥ corr(GEGL, GEGL), and MAD(port, GEGL) exceeds MAD(GEGL, GEGL) by at most 0.0005. Mean gray agrees within 0.011. The 0.98 correlation target from the spec is reached only where GEGL's own run-to-run correlation reaches it; on smooth images the sampling noise dominates. On DSC00057 (exported color image) port vs GEGL correlation is 0.970.
 
+**darktable module vs GEGL** (`itests/itest_gegl.py`, `out/validation/gegl_module.txt`). The same comparison through darktable-cli: the module's STRESS (linear encoding) against `gegl:c2g` on the same working-space RGB values (linear Rec.2020). Over 5 images × 2 settings (radius 300 with 4 samples and 10 iterations; radius 100 with 6 samples, 20 iterations and enhance shadows), corr(darktable, GEGL) is at least corr(GEGL, GEGL) in 9 cases and 0.006 below it in one (gray ramp, enhance shadows), and mean gray differs by at most 0.008.
+
 ### Global vs cv2.decolor (`tests/test_opencv.py`, `out/validation/opencv.txt`)
 
 | image | CLI poly vs cv2: corr / MAD (8-bit) | rtcpd vs cv2: corr / MAD |

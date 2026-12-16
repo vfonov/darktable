@@ -1,10 +1,11 @@
-# Task: color-to-gray (c2g) module for darktable, three algorithms
+# Task: color-to-gray (c2g) module for darktable, three algorithms plus one optional
 
 Implement a darktable processing module, `c2g` ("color to gray"), in my darktable fork. It has a **method** selector with three algorithms, so I can compare them on the same image:
 
 1. **STRESS**: a port of GEGL's `gegl:c2g` (what GIMP's *Colors → Desaturate → Color to Gray* uses). Local, with random sampling.
 2. **Global**: contrast-preserving decolorization (Lu, Xu & Jia; GcsDecolor variant). One image-wide gray mapping.
 3. **Gradient**: gradient-domain conversion (structure tensor → target gradient → reintegration), after Farup, Pedersen & Alsam 2018.
+4. **STRESS-AD** (optional, after 1–3 work): STRESS with the envelopes computed by anisotropic diffusion instead of random sampling, after Sagvold & Farup 2023. Same idea as method 1 without its noise; it reuses the diffusion solver from method 3.
 
 The goal is a fair comparison of how they look, not a polished upstream contribution. Correctness and matching preview/export come first, then speed.
 
@@ -31,7 +32,8 @@ The goal is a fair comparison of how they look, not a polished upstream contribu
 
 ## 1. References to read first
 
-- GEGL c2g source: `operations/common/c2g.c` and `operations/common/envelopes.h` in GEGL (`apt-get source gegl` or GitHub `GNOME/gegl`). Kolås, Farup & Rizzi, *STRESS: A new spatial colour algorithm* (2009).
+- GEGL c2g source: `operations/common/c2g.c` and `operations/common/envelopes.h` in GEGL (`apt-get source gegl` or GitHub `GNOME/gegl`). Kolås, Farup & Rizzi, *Spatio-Temporal Retinex-Inspired Envelope with Stochastic Sampling: A Framework for Spatial Color Algorithms*, Journal of Imaging Science and Technology 55(4), 040503, 2011, doi:10.2352/J.ImagingSci.Technol.2011.55.4.040503. PDF: https://ivarfa.folk.ntnu.no/publications/journal/Kolaas_11_jist.pdf
+- Sagvold & Farup, *Spatio–Temporal Retinex–Inspired Envelopes with Anisotropic Diffusion*, Journal of Imaging Science and Technology 67(6), 060407, 2023 (presented at Electronic Imaging 2024), doi:10.2352/J.ImagingSci.Technol.2023.67.6.060407. **I have the PDF locally as `JIST_2023_060407_Petter-Sagvold.pdf`**: look for it under `/app` (for example `find /app -name 'JIST_2023_060407*'`); if it isn't there, ask me where it is. Basis for method 4. It replaces STRESS's stochastic sampling, which causes chromatic noise, with an adapted constrained linear anisotropic diffusion that computes the maximum and minimum envelopes.
 - Lu, Xu & Jia, *Real-time Contrast Preserving Decolorization*, SIGGRAPH Asia 2012 technical brief: https://www.lxu.me/mypapers/siga12t_color2gray.pdf
 - Lu, Xu & Jia, *Contrast Preserving Decolorization with Perception-Based Quality Metrics*, IJCV 2014 (also defines the CCPR/CCFR/E-score metrics): https://www.cse.cuhk.edu.hk/leojia/papers/decolorization_ijcv14.pdf
 - OpenCV's `cv::decolor` (in the `photo` module) implements Lu/Xu/Jia. Use its source as a second reference and `cv2.decolor` as a numerical baseline.
@@ -86,7 +88,15 @@ CLI: `tools/c2g/c2g_cli.c` reads and writes 16-bit or float TIFF (libtiff is alr
 - Parameters: strength (blend factor between ∇L and G), smoothing σ, iterations / solver tolerance.
 - **Scale consistency** is the hard part. The result must look the same at preview size and at full size. Prefer a multigrid solver whose number of levels follows the image size, and test preview vs export explicitly (see section 6).
 
-### 2d. Synthetic test images
+### 2d. STRESS-AD (optional; Sagvold & Farup 2023)
+Do this only after 2a–2c pass their validation.
+- Read the 2023 paper (local PDF above) and implement its envelope computation exactly: how the diffusion tensor is built, how the constraint keeps the max envelope ≥ the signal and the min envelope ≤ the signal, the number of iterations / time step, and the parameters it exposes. Then apply STRESS's existing color-to-gray step (from the 2a port) to the new envelopes.
+- Reuse the anisotropic-diffusion / solver code from 2c where the maths is the same. Factor it into shared functions in `c2g_core.h` rather than copying it.
+- The paper's main tasks may be image enhancement rather than color-to-gray. If its formulation for gray conversion differs from STRESS c2g, or the paper doesn't cover gray conversion, say so and explain how you combined them.
+- Parameters are in full-resolution pixels and scaled like the others; output must be deterministic and must not depend on tiling or zoom.
+- Validate: compared with 2a on the same image, the result should look similar in structure but without the speckle noise. Report a noise measure (for example the standard deviation of the result minus a slightly blurred version, on flat regions) for both, plus the running time.
+
+### 2e. Synthetic test images
 Generate in `tools/c2g/make_test_images.py`:
 - isoluminant colour patches (red/green, blue/orange, etc. at equal CIE L*), which plain luminance renders flat
 - a hue sweep at constant L*
@@ -111,7 +121,7 @@ Generate in `tools/c2g/make_test_images.py`:
 Parameters (with introspection comments for ranges, defaults and descriptions; version 1):
 
 ```c
-typedef enum dt_iop_c2g_method_t { C2G_STRESS = 0, C2G_GLOBAL_RTCPD = 1, C2G_GLOBAL_GCS = 2, C2G_GRADIENT = 3 } dt_iop_c2g_method_t;
+typedef enum dt_iop_c2g_method_t { C2G_STRESS = 0, C2G_GLOBAL_RTCPD = 1, C2G_GLOBAL_GCS = 2, C2G_GRADIENT = 3, C2G_STRESS_AD = 4 } dt_iop_c2g_method_t;
 typedef struct dt_iop_c2g_params_t
 {
   dt_iop_c2g_method_t method;  // default C2G_GLOBAL_RTCPD
@@ -128,6 +138,8 @@ typedef struct dt_iop_c2g_params_t
   float grad_strength;         // 0..2, default 1
   float grad_sigma;            // full-res px, default 2
   int grad_iterations;         // default per solver
+  // STRESS-AD (method 4): use the paper's parameters; radius above is reused if the paper
+  // has an equivalent scale parameter. Add fields here as needed and document them.
 } dt_iop_c2g_params_t;
 ```
 
@@ -159,10 +171,11 @@ Pipeline details:
    - GEGL c2g (external `gegl` on the exported TIFF) and the module's STRESS
    - `cv2.decolor`, module global-rtcpd and global-gcs
    - module gradient
+   - module STRESS-AD (if implemented), next to STRESS so the noise difference is easy to see
    
    Output a labelled contact sheet per image (PNG) and one `index.html` with all sheets plus a table of metrics.
 2. **Metrics:** CCPR, CCFR and E-score (Lu/Xu/Jia; reimplement from the IJCV paper, Python is fine since they run on small images), plus processing time. Note in the report that metrics don't replace looking at the pictures.
-3. **Preview/export consistency test:** for STRESS and gradient, render the full image at 100 % and at 25 % size (darktable-cli `--width`/`--height` or `--hq` options), downscale the full one to the same size, and report the difference. This catches the zoom/scale bug.
+3. **Preview/export consistency test:** for STRESS, gradient and STRESS-AD, render the full image at 100 % and at 25 % size (darktable-cli `--width`/`--height` or `--hq` options), downscale the full one to the same size, and report the difference. This catches the zoom/scale bug.
 4. **Invariance tests:** neutral gray ramp unchanged; uniform colour image stays uniform; each method deterministic (two renders identical).
 5. **GUI smoke test:** start darktable under Xvfb with the test configdir, open an image in the darkroom, enable the module, switch methods, and take screenshots (xdotool + ImageMagick `import`). Save them in `tools/c2g/screenshots/`.
 
@@ -188,7 +201,8 @@ Make the XMP generation a small helper. The module's params are stored hex-encod
 4. Gradient method.
 5. darktable module, CPU only, global method first, then STRESS, then gradient.
 6. Comparison tools and consistency tests.
-7. OpenCL.
-8. README and report.
+7. STRESS-AD (2d), first in `c2g_core.h` + CLI, then in the module.
+8. OpenCL.
+9. README and report.
 
 If you get stuck on something for more than a couple of attempts (especially tiling or the preview-pipe handshake), stop, write down what you tried, and ask me rather than working around it in a way that changes how the algorithms behave.

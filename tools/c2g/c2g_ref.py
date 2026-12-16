@@ -337,7 +337,7 @@ def stress_gray(u, emax, emin, enhance=False, encoding="perceptual"):
     return srgb_eotf(r) if encoding == "perceptual" else r
 
 
-def stread(rgb_lin, radius=300.0, attachment=0.125, steps=4, kappa=1e4, scale=1.0, enhance=False,
+def stread(rgb_lin, radius=300.0, attachment=2.0, steps=4, kappa=1e4, scale=1.0, enhance=False,
            encoding="perceptual", init="bounds", diffusion=0, solver="implicit", nit=500, dt=0.25,
            lam=0.001):
     """Returns (gray linear, envelopes (6, h, w): E_max R,G,B then E_min R,G,B)."""

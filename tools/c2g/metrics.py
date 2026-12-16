@@ -78,6 +78,29 @@ def scores(color_lin, gray_lin, size=256, random_per_pixel=4, seed=20140101):
     return {"ccpr": ccpr, "ccfr": ccfr, "escore": float(e)}
 
 
+def flat_noise(gray_lin, color_lin, thr=0.002, sigma=1.5):
+    """Speckle measure: std of L*/100 minus its Gaussian blur (sigma px) over
+    flat regions, where the colour image (sRGB-encoded, each channel blurred
+    with sigma 2) has gradient magnitude, summed over channels, < thr; colour
+    edges of equal luminance are not flat. Returns (noise, flat fraction)."""
+    from scipy.ndimage import gaussian_filter
+    enc = ref.srgb_oetf(np.clip(color_lin[..., :3], 0.0, None))
+    g2 = 0.0
+    for c in range(3):
+        gy, gx = np.gradient(gaussian_filter(enc[..., c], 2.0))
+        g2 = g2 + gx * gx + gy * gy
+    mask = np.sqrt(g2) < thr
+    L = ref.lstar_from_y(np.clip(gray_lin, 0.0, None)) / 100.0
+    return float((L - gaussian_filter(L, sigma))[mask].std()), float(mask.mean())
+
+
+def local_contrast(gray_lin, sigma=20.0):
+    """std of L* minus its Gaussian blur (sigma px): local (retinex) contrast."""
+    from scipy.ndimage import gaussian_filter
+    L = ref.lstar_from_y(np.clip(gray_lin, 0.0, None))
+    return float((L - gaussian_filter(L, sigma)).std())
+
+
 def _read(path):
     import tifffile
     raw = tifffile.imread(path)

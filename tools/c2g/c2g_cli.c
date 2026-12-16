@@ -150,7 +150,7 @@ static void usage(void)
           "          --diffusion aniso|iso --kappa K (1e4) --dform code|paper (code)\n"
           "          --solver implicit|steady|explicit --max-iter N (200) --tol T (1e-5) --dt T (0.25)\n"
           "  stread (STRESS-AD: STRESS envelopes by constrained anisotropic diffusion):\n"
-          "          --radius R (300, full-res px: T = R^2/2) --attachment A (0.125 = lambda T)\n"
+          "          --radius R (300, full-res px: T = R^2/2) --attachment A (2 = lambda T)\n"
           "          --steps N (4) --kappa K (1e4) --sigma S (0, full-res px) --diffusion aniso|iso\n"
           "          --enhance-shadows --init bounds|image (bounds: E_max = 1, E_min = 0)\n"
           "          --solver implicit|explicit; explicit (paper scheme, buffer px): --nit N (500)\n"

@@ -985,7 +985,7 @@ static void test_stread_defaults(void)
 {
   c2g_stread_params_t p = stread_defaults(3);
   CHECK_NEAR(p.radius, 300.0, 0.0);
-  CHECK_NEAR(p.attachment, 0.125, 1e-9);
+  CHECK_NEAR(p.attachment, 2.0, 1e-9);
   CHECK(p.steps == 4);
   CHECK_NEAR(p.kappa, 1e4, 0.0);
   CHECK_NEAR(p.sigma, 0.0, 0.0);

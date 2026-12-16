@@ -1880,7 +1880,8 @@ enum { C2G_STREAD_INIT_BOUNDS = 0, C2G_STREAD_INIT_IMAGE = 1 };
 typedef struct c2g_stread_params_t
 {
   float radius;      /* full-res px (300): T = radius^2 / 2 */
-  float attachment;  /* lambda T (0.125 = paper's lambda N dt, N = 500, dt = 0.25 assumed) */
+  float attachment;  /* lambda T (2: local contrast as STRESS; the paper's lambda = 0.001, N = 500
+                      * give 0.125 at dt = 0.25, 2 at dt = 4; it does not state dt) */
   int steps;         /* implicit steps (4) */
   float kappa;       /* (1e4) */
   float sigma;       /* Gaussian smoothing of u0 for the tensor, full-res px (0) */
@@ -1904,7 +1905,7 @@ C2G_INLINE void c2g_stread_params_init(c2g_stread_params_t *p)
 {
   memset(p, 0, sizeof(*p));
   p->radius = 300.0f;
-  p->attachment = 0.125f;
+  p->attachment = 2.0f;
   p->steps = 4;
   p->kappa = 1e4f;
   p->sigma = 0.0f;

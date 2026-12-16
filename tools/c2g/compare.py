@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contact sheets comparing colour-to-gray conversions.
+"""Contact sheets comparing color-to-gray conversions.
 
 For every input (the test raws and the synthetic images) this exports through
 darktable-cli (throwaway configdir) and writes, under out/compare/:
@@ -11,14 +11,14 @@ Columns:
   color        c2g disabled
   luminance    c2g strength 0 (Y of the working profile)
   monochrome   darktable's monochrome module, default parameters
-  gegl         gegl:c2g on the exported colour image (radius scaled to it)
+  gegl         gegl:c2g on the exported color image (radius scaled to it)
   stress       c2g STRESS (module defaults)
   stread       c2g STRESS-AD (module defaults); exported with OpenCL on the
                NVIDIA device (--stread-device), since its CPU path takes
                about 12 minutes on a 33 MP raw; GPU and CPU outputs agree
                within the itest_opencl tolerance
-  cv2          cv2.decolor on the 8-bit sRGB colour export
-  rtcpd, gcs   c2g global; weights estimated with c2g_cli on the colour
+  cv2          cv2.decolor on the 8-bit sRGB color export
+  rtcpd, gcs   c2g global; weights estimated with c2g_cli on the color
                export in darktable's working space (linear Rec.2020), which
                is what "estimate from image" does on the preview
   gradient     c2g gradient (module defaults)
@@ -138,7 +138,7 @@ def process(name, src, outdir, width, is_raw, full_width):
 
     color, t_col, _ = dt_export(src, [c2g_entry(enabled=False)], os.path.join(outdir, "color.tif"), w, auto)
     add("color", color, t_col, 0.0)
-    # colour in the working space for the weight estimate
+    # color in the working space for the weight estimate
     x = os.path.join(outdir, "color_rec2020.xmp")
     with open(x, "w") as f:
         f.write(xmp.xmp([c2g_entry(enabled=False)], auto_presets_applied=auto))
@@ -222,7 +222,7 @@ def write_index(root, results):
            "<style>body{font-family:sans-serif;margin:16px}td,th{padding:2px 8px;text-align:right}"
            "td:first-child,th:first-child{text-align:left}table{border-collapse:collapse;margin-bottom:24px}"
            "tr:nth-child(even){background:#f0f0f0}</style></head><body>\n"
-           "<h1>c2g: colour-to-gray comparison</h1>\n"
+           "<h1>c2g: color-to-gray comparison</h1>\n"
            "<p>Metrics: CCPR / CCFR / E-score (Lu, Xu, Jia, IJCV 2014), tau = 1..15 L*, on the exported images. "
            "Method time: time of the module under test (c2g or monochrome) from darktable -d perf; GEGL and cv2: their own run time. "
            "Export time: whole darktable-cli run. Metrics do not replace looking at the pictures.</p>\n"

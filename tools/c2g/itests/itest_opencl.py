@@ -5,10 +5,10 @@ each OpenCL platform with the module's arguments, against the CPU core.
 TestDarktable exports through darktable-cli on the CPU and on the NVIDIA
 device. darktable cannot use the pocl device on this machine: image buffer
 allocation fails with CL_INVALID_OPERATION and the CPU fallback then
-produces wrong colours, with stock modules too (sigmoid alone: max
+produces wrong colors, with stock modules too (sigmoid alone: max
 difference 0.84), so pocl is only tested at the kernel level.
 
-Inputs are float TIFFs (a synthetic image and a colour export of a raw), so
+Inputs are float TIFFs (a synthetic image and a color export of a raw), so
 the darktable pipe is colorin -> c2g -> colorout and differences come from
 c2g. The gradient method runs on the GPU too (src/iop/c2g_cl_gradient.h; its
 stages are tested in itest_opencl_gradient.py); when the image does not fit

@@ -132,7 +132,7 @@ static void usage(void)
   fprintf(stderr,
           "usage: c2g_cli --method none|luminance|global|gcs|poly|stress|gradient|stread [options] in.tif out.tif\n"
           "  global (= rtcpd): Lu/Xu/Jia real-time bimodal energy; gcs: GcsDecolor2\n"
-          "  poly: 9-term polynomial model as in OpenCV cv::decolor (min-max normalised)\n"
+          "  poly: 9-term polynomial model as in OpenCV cv::decolor (min-max normalized)\n"
           "  --strength S         blend luminance (0) -> method (1), default 1\n"
           "  --encoding E         linear|perceptual, default perceptual\n"
           "  --input-transfer T   auto|linear|srgb (auto: float=linear, int=srgb)\n"
@@ -144,7 +144,7 @@ static void usage(void)
           "  --origin X0,Y0       full-image coordinates of the input's top-left pixel\n"
           "  stress: --radius R (300, full-res px) --samples N (4) --iterations N (10)\n"
           "          --enhance-shadows; GEGL works on linear data: use --encoding linear\n"
-          "  gradient (Farup 2018 anisotropic diffusion of the colour gradient):\n"
+          "  gradient (Farup 2018 anisotropic diffusion of the color gradient):\n"
           "          --grad-strength S (1) --sigma S (2, full-res px) --grad-radius R (100, full-res px)\n"
           "          --steps N (4) --metric lab|din99 (din99) --magnitude eq2|eq3 (eq2)\n"
           "          --diffusion aniso|iso --kappa K (1e4) --dform code|paper (code)\n"

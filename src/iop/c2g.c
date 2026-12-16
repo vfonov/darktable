@@ -16,7 +16,7 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-/* c2g: colour-to-gray conversion with three methods for comparison:
+/* c2g: color-to-gray conversion with three methods for comparison:
  *  - STRESS (Kolås, Farup, Rizzi 2011), a port of gegl:c2g
  *  - global linear mixing: Lu, Xu, Jia 2012 (rtcpd) or GcsDecolor2
  *  - gradient domain: Farup, Pedersen, Alsam 2018
@@ -207,7 +207,7 @@ int legacy_params(dt_iop_module_t *self,
   {
     // version 1 is version 2 without the STRESS-AD fields
     const size_t v1_size = offsetof(dt_iop_c2g_params_v2_t, stread_attachment);
-    dt_iop_c2g_params_v2_t *n = malloc(sizeof(dt_iop_c2g_params_v2_t));
+    dt_iop_c2g_params_v2_t *n = calloc(1, sizeof(dt_iop_c2g_params_v2_t));
     memcpy(n, old_params, v1_size);
     n->stread_attachment = 2.0f;
     n->stread_steps = 4;

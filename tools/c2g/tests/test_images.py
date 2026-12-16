@@ -69,7 +69,7 @@ class TestSyntheticImages(unittest.TestCase):
     def test_uniform_is_uniform(self):
         lin, _ = self.load_lab("uniform")
         self.assertEqual(np.ptp(lin.reshape(-1, 3), axis=0).max(), 0.0)
-        self.assertGreater(np.ptp(lin[0, 0]), 0.1)  # it is coloured
+        self.assertGreater(np.ptp(lin[0, 0]), 0.1)  # it is colored
 
     def test_smooth_gradient_is_smooth(self):
         lin, _ = self.load_lab("smooth")

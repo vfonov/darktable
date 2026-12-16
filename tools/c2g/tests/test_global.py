@@ -55,7 +55,7 @@ class TestGlobalVsReference(CliTestCase):
         for method in ("global", "gcs"):
             out, _ = self.run_method("isoluminant", method)
             L = ref.lstar_from_y(out[..., 0])
-            # 4 rows of colour pairs (alternating 32 px blocks). One linear mix cannot keep
+            # 4 rows of color pairs (alternating 32 px blocks). One linear mix cannot keep
             # every pair apart, so require contrast on average (luminance gives 0 everywhere).
             rows = [abs(L[r, 16] - L[r, 48]) for r in (10, 74, 138, 202)]
             self.assertGreater(np.mean(rows), 10.0, f"{method}: {rows}")

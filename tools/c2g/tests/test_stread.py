@@ -52,7 +52,7 @@ class TestStreadImplicit(StreadCase):
 
 
 class TestStreadExplicit(StreadCase):
-    """The paper's scheme (centred differences, Neumann, 50 Euler steps); 1e-5."""
+    """The paper's scheme (centered differences, Neumann, 50 Euler steps); 1e-5."""
 
     CASES = [
         ("ishihara", (), {}),

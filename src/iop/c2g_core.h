@@ -17,7 +17,7 @@
 */
 
 /*
- * c2g_core.h: colour-to-gray algorithms, plain C99, no darktable dependencies.
+ * c2g_core.h: color-to-gray algorithms, plain C99, no darktable dependencies.
  *
  * Shared by the darktable module (src/iop/c2g.c) and the standalone
  * prototype/CLI (tools/c2g/c2g_cli.c), so both run exactly the same code.
@@ -94,7 +94,7 @@ C2G_INLINE void c2g_colorspace_init(c2g_colorspace_t *cs, const float m[3][3])
   }
 }
 
-/* relative luminance Y of a linear RGB triplet, normalised so white = 1 */
+/* relative luminance Y of a linear RGB triplet, normalized so white = 1 */
 C2G_INLINE float c2g_luminance(const c2g_colorspace_t *cs, const float rgb[3])
 {
   return (cs->rgb_to_xyz[1][0] * rgb[0] + cs->rgb_to_xyz[1][1] * rgb[1] + cs->rgb_to_xyz[1][2] * rgb[2])
@@ -498,7 +498,7 @@ C2G_INLINE void c2g_global_apply(const float *rgb, float *gray, const size_t npi
 /* IJCV 2014), ported from OpenCV's cv::decolor (modules/photo/src/          */
 /* contrast_preserve.{cpp,hpp}): 9 terms R^r G^g B^b with 0 < r+g+b <= 2,   */
 /* weak-order alpha, sigma = 0.02, at most 16 fixed-point iterations, tol    */
-/* 1e-4 on the energy, output min-max normalised. Differences: the input is */
+/* 1e-4 on the energy, output min-max normalized. Differences: the input is */
 /* area-averaged (OpenCV: bilinear) when h + w > 800, and the 9x9 normal     */
 /* system is solved with a pseudo-inverse (OpenCV: DECOMP_NORMAL), which    */
 /* also handles neutral input where the system is singular.                 */
@@ -633,7 +633,7 @@ C2G_INLINE void c2g_poly_estimate(const float *rgb, const int w, const int h, c2
   double *P = (double *)malloc(sizeof(double) * m * C2G_POLY_NTERMS);
   double *tmpg = (double *)malloc(sizeof(double) * m * 3);
 
-  /* colour gradient magnitude in CIELAB / 100 */
+  /* color gradient magnitude in CIELAB / 100 */
   for(int c = 0; c < 3; c++)
   {
     for(size_t i = 0; i < n; i++)
@@ -741,7 +741,7 @@ C2G_INLINE void c2g_poly_estimate(const float *rgb, const int w, const int h, c2
   free(tmpg); free(P); free(alf); free(cg); free(lab_grad); free(ch); free(small);
 }
 
-/* gray (linear) = decode(poly(encoded rgb)), optionally min-max normalised in
+/* gray (linear) = decode(poly(encoded rgb)), optionally min-max normalized in
  * the encoded domain as OpenCV does */
 C2G_INLINE void c2g_poly_apply(const float *rgb, float *gray, const size_t npix, const c2g_poly_params_t *p,
                                const int normalize)
@@ -898,7 +898,7 @@ C2G_INLINE void c2g_stress_offset(const uint64_t seed, const int64_t X, const in
   c2g__stress_offset_k0(seed, key, c2g__stress_k0(seed, key), attempt, radius, lut_cos, lut_sin, o);
 }
 
-/* STRESS colour-to-gray step (GEGL c2g.c) for one pixel p (encoded) with
+/* STRESS color-to-gray step (GEGL c2g.c) for one pixel p (encoded) with
  * per-channel envelopes: |p| / (|p| + |p - max|), or with enhance_shadows
  * |p - min| / (|p - min| + |p - max|); decoded to linear. Shared by STRESS
  * (sampled envelopes) and STRESS-AD (diffused envelopes). */
@@ -1016,7 +1016,7 @@ C2G_INLINE void c2g_stress(const float *rgb, float *gray, const c2g_roi_t roi, c
 /* Conversion by Linear Anisotropic Diffusion of Perceptual Colour Metrics",*/
 /* CVCS 2018, cross-checked with Farup's colourlab (image.c2g_diffusion).    */
 /*                                                                          */
-/*  u  = colour image in CIELAB or DIN99 (Euclidean Delta E99), divided by   */
+/*  u  = color image in CIELAB or DIN99 (Euclidean Delta E99), divided by   */
 /*       100 so black-to-white is 1 (colourlab's `scale`)                    */
 /*  S  = Di Zenzo structure tensor of u (Eq. 1) from forward differences of  */
 /*       u smoothed with a Gaussian of sigma (full-res px; 0 = unsmoothed)   */
@@ -1098,7 +1098,7 @@ C2G_INLINE float c2g_dfun(const float lambda, const float kappa, const int form)
   return 1.0f / (1.0f + kappa * (form ? l * l : l));
 }
 
-/* normalised Gaussian weights k[0 .. 2r], r = ceil(3 sigma) (sigma > 0.1);
+/* normalized Gaussian weights k[0 .. 2r], r = ceil(3 sigma) (sigma > 0.1);
  * shared by the CPU blur and the OpenCL driver */
 C2G_INLINE float *c2g__gauss_weights(const float sigma, int *radius)
 {
@@ -1314,7 +1314,7 @@ C2G_INLINE double c2g__dot(const float *a, const float *b, const int w, const in
 
 /* ---- black-box multigrid for alpha I + tau G^T D G ---------------------- */
 /*                                                                          */
-/* Vertex-centred coarsening (coarse node (I,J) = fine node (2I,2J)) with    */
+/* Vertex-centered coarsening (coarse node (I,J) = fine node (2I,2J)) with   */
 /* operator-dependent interpolation (Dendy, "Black box multigrid", J. Comp.  */
 /* Phys. 48, 1982; de Zeeuw, J. Comp. Appl. Math. 33, 1990): fine nodes     */
 /* between two coarse nodes take weights from the stencil collapsed across  */
@@ -1596,7 +1596,7 @@ C2G_INLINE float c2g__stencil_offdiag(const c2g__mg_level_t *L, const float *x, 
   return s;
 }
 
-/* one 4-colour Gauss-Seidel sweep; colour order 0..3 or reversed */
+/* one 4-color Gauss-Seidel sweep; color order 0..3 or reversed */
 C2G_INLINE void c2g__mg_smooth(const c2g__mg_t *mg, const int l, float *x, const float *b, const int reverse)
 {
   const c2g__mg_level_t *L = &mg->lev[l];
@@ -1673,7 +1673,7 @@ C2G_INLINE float c2g__mg_prolong_point(const c2g__mg_level_t *L, const c2g__mg_l
   return wk[0] * r0[X0] + wk[1] * r0[X1] + wk[2] * r1[X0] + wk[3] * r1[X1];
 }
 
-/* V-cycle: x_l = M_l b_l, starting from x_l = 0; symmetric (forward colour
+/* V-cycle: x_l = M_l b_l, starting from x_l = 0; symmetric (forward color
  * order before, reverse after the coarse correction) */
 C2G_INLINE void c2g__mg_vcycle(c2g__mg_t *mg, const int l)
 {
@@ -2014,7 +2014,7 @@ C2G_INLINE int c2g_gradient(const float *rgb, float *gray, const c2g_roi_t roi, 
 /*   dimensionless strength of the data term and the result does not depend */
 /*   on the buffer scale. Eigenvalues per full-res pixel.                    */
 /* explicit (reference, buffer pixels, no scaling): the paper's scheme,      */
-/*   `nit` Euler steps of dt with lambda = `lambda`, centred differences     */
+/*   `nit` Euler steps of dt with lambda = `lambda`, centered differences    */
 /*   with replicated borders (Neumann) for the tensor and the diffusion.     */
 /*   The paper does not state dt.                                           */
 /* ------------------------------------------------------------------------ */
@@ -2084,8 +2084,8 @@ C2G_INLINE int c2g__clampi(const int v, const int lo, const int hi)
 }
 
 /* D from the structure tensor of n_ch planes (forward differences, as the
- * operator G; centred = 1: centred differences with replicated borders) */
-C2G_INLINE void c2g__stread_tensor(const float *u, const int nch, const int w, const int h, const int centred,
+ * operator G; centered = 1: centered differences with replicated borders) */
+C2G_INLINE void c2g__stread_tensor(const float *u, const int nch, const int w, const int h, const int centered,
                                    const float s2, const float kappa, const int iso, float *d11, float *d12,
                                    float *d22)
 {
@@ -2102,7 +2102,7 @@ C2G_INLINE void c2g__stread_tensor(const float *u, const int nch, const int w, c
       {
         const float *uc = u + c * n;
         float dx, dy;
-        if(centred)
+        if(centered)
         {
           dx = 0.5f * (uc[(size_t)j * w + c2g__clampi(i + 1, 0, w - 1)] - uc[(size_t)j * w + c2g__clampi(i - 1, 0, w - 1)]);
           dy = 0.5f * (uc[(size_t)c2g__clampi(j + 1, 0, h - 1) * w + i] - uc[(size_t)c2g__clampi(j - 1, 0, h - 1) * w + i]);
@@ -2122,7 +2122,7 @@ C2G_INLINE void c2g__stread_tensor(const float *u, const int nch, const int w, c
     }
 }
 
-/* explicit reference step: e += dt (div(D grad e) - lambda (e - u)), centred
+/* explicit reference step: e += dt (div(D grad e) - lambda (e - u)), centered
  * differences, replicated borders; q: 2 n scratch */
 C2G_INLINE void c2g__stread_explicit_step(float *e, const float *u, const float *d11, const float *d12,
                                           const float *d22, const int w, const int h, const float dt,

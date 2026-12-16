@@ -400,7 +400,7 @@ fail:
   return err;
 }
 
-/* c2g__mg_smooth: one 4-colour sweep on level l, forward or reverse */
+/* c2g__mg_smooth: one 4-color sweep on level l, forward or reverse */
 C2G_INLINE int c2g_cl_smooth(const c2g_cl_backend_t *B, const c2g_cl_mg_t *mg, const int l, void *b,
                              const int reverse)
 {

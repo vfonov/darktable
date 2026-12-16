@@ -7,12 +7,12 @@ Every image is written in three encodings:
   <name>_srgb8.png   uint8, sRGB transfer (input for cv2.decolor)
 
 Images:
-  isoluminant  pairs of colours at equal CIE L* (plain luminance renders them flat)
+  isoluminant  pairs of colors at equal CIE L* (plain luminance renders them flat)
   hue_sweep    hue circle at constant L*, chroma growing from 0 (top) to max (bottom)
   ishihara     Ishihara-like dot pattern: figure and ground differ in hue only
-  smooth       smooth bilinear colour gradient (banding / halo check)
+  smooth       smooth bilinear color gradient (banding / halo check)
   gray_ramp    neutral ramp linear in L* (every method should leave it unchanged)
-  uniform      one flat colour (must stay uniform)
+  uniform      one flat color (must stay uniform)
 
 Usage: make_test_images.py [outdir]   (default: tools/c2g/out/synth)
 """

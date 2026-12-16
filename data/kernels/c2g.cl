@@ -16,7 +16,7 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-/* c2g (colour to gray): OpenCL versions of the per-pixel global mix and of
+/* c2g (color to gray): OpenCL versions of the per-pixel global mix and of
  * STRESS. They follow src/iop/c2g_core.h operation by operation (same
  * hashing, sampling order and envelope); see that file for the algorithms.
  * The STRESS sampling is a port of gegl:c2g (GEGL, LGPL-3.0-or-later,
@@ -631,7 +631,7 @@ c2g_mg_rap(global const float *d11, global const float *d12, global const float 
   for(int q = 0; q < 9; q++) o[q] = cs[q];
 }
 
-/* c2g__mg_smooth, level 0, one colour (pi, pj) of the 4-colour sweep */
+/* c2g__mg_smooth, level 0, one color (pi, pj) of the 4-color sweep */
 kernel void
 c2g_mg_smooth0(global float *x, global const float *b, global const float *diag, global const float *d11,
                global const float *d12, global const float *d22, const int w, const int h, const float alpha,

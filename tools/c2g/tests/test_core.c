@@ -35,7 +35,7 @@ static int g_checks = 0, g_failures = 0;
     printf("%-40s %s\n", #fn, g_failures == _f ? "ok" : "FAIL");               \
   } while(0)
 
-/* ---------------------------------------------------------------- colour */
+/* ---------------------------------------------------------------- color */
 
 static void test_srgb_transfer(void)
 {
@@ -403,7 +403,7 @@ static void test_poly_isoluminant_and_deterministic(void)
   CHECK(p1.iterations >= 1 && p1.iterations <= 16);
   float *gray = malloc(sizeof(float) * w * h);
   c2g_poly_apply(img, gray, (size_t)w * h, &p1, 1);
-  /* min-max normalised (in the encoded domain): two colours -> 0 and 1 */
+  /* min-max normalized (in the encoded domain): two colors -> 0 and 1 */
   CHECK_NEAR(fabsf(c2g_srgb_oetf(gray[0]) - c2g_srgb_oetf(gray[w - 1])), 1.0, 1e-5);
   free(gray);
   free(img);
@@ -411,7 +411,7 @@ static void test_poly_isoluminant_and_deterministic(void)
 
 /* ---------------------------------------------------------------- STRESS */
 
-/* textured colour test image: smooth colour field plus hashed noise blocks */
+/* textured color test image: smooth color field plus hashed noise blocks */
 static float *make_texture_bs(int w, int h, int stride, int bs)
 {
   float *img = malloc(sizeof(float) * stride * w * h);
@@ -949,8 +949,8 @@ static void test_gradient_isoluminant_and_mean(void)
 
 static void test_gradient_scale_and_determinism(void)
 {
-  /* random colour blocks of 16 px (4 px at 1/4 scale): every block edge is a
-   * hard colour edge, a worst case for resampling. Measured MAD: 0.0105 here,
+  /* random color blocks of 16 px (4 px at 1/4 scale): every block edge is a
+   * hard color edge, a worst case for resampling. Measured MAD: 0.0105 here,
    * 0.017 with 8 px blocks, 0.006 with 32 px; STRESS gives 0.009-0.010. */
   const int w = 256, h = 256, stride = 4, f = 4;
   float *img = make_texture_bs(w, h, stride, 16);

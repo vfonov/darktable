@@ -2,8 +2,8 @@
 """Decolorization quality metrics of Lu, Xu and Jia, "Contrast Preserving
 Decolorization with Perception-Based Quality Metrics", IJCV 110 (2014).
 
-For a colour image I and gray result g (both converted to perceptual units:
-CIELAB Delta E for colour, L* of g for gray) and pixel pairs (x, y):
+For a color image I and gray result g (both converted to perceptual units:
+CIELAB Delta E for color, L* of g for gray) and pixel pairs (x, y):
 
   CCPR = #{(x,y) in Omega : |g_x - g_y| >= tau} / |Omega|,
          Omega = {(x,y) : delta(x,y) >= tau}             (contrast preserved)
@@ -80,8 +80,8 @@ def scores(color_lin, gray_lin, size=256, random_per_pixel=4, seed=20140101):
 
 def flat_noise(gray_lin, color_lin, thr=0.002, sigma=1.5):
     """Speckle measure: std of L*/100 minus its Gaussian blur (sigma px) over
-    flat regions, where the colour image (sRGB-encoded, each channel blurred
-    with sigma 2) has gradient magnitude, summed over channels, < thr; colour
+    flat regions, where the color image (sRGB-encoded, each channel blurred
+    with sigma 2) has gradient magnitude, summed over channels, < thr; color
     edges of equal luminance are not flat. Returns (noise, flat fraction)."""
     from scipy.ndimage import gaussian_filter
     enc = ref.srgb_oetf(np.clip(color_lin[..., :3], 0.0, None))

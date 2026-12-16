@@ -288,14 +288,14 @@ def gradient_explicit(rgb_lin, nit, dt=0.25, **kw):
 # the structure tensor of u0 (summed over channels), d = 1/(1 + kappa l^2).
 # Gray: STRESS's c2g step on the envelopes (GEGL c2g.c).
 
-def _centred(u):
+def _centered(u):
     """Centred differences with replicated borders (Neumann)."""
     p = np.pad(u, [(0, 0)] * (u.ndim - 2) + [(1, 1), (1, 1)], mode="edge")
     return 0.5 * (p[..., 1:-1, 2:] - p[..., 1:-1, :-2]), 0.5 * (p[..., 2:, 1:-1] - p[..., :-2, 1:-1])
 
 
-def stread_tensor(u, centred=False, s2=1.0, kappa=1e4, diffusion=0):
-    gx, gy = _centred(u) if centred else _grad_fwd(u)
+def stread_tensor(u, centered=False, s2=1.0, kappa=1e4, diffusion=0):
+    gx, gy = _centered(u) if centered else _grad_fwd(u)
     s11, s12, s22 = (gx * gx).sum(0), (gx * gy).sum(0), (gy * gy).sum(0)
     if diffusion:
         return np.ones_like(s11), np.zeros_like(s11), np.ones_like(s11)
@@ -348,7 +348,7 @@ def stread(rgb_lin, radius=300.0, attachment=2.0, steps=4, kappa=1e4, scale=1.0,
         u = srgb_oetf(u)
     h, w = u.shape[1:]
     explicit = solver == "explicit"
-    d11, d12, d22 = stread_tensor(u, centred=explicit, s2=1.0 if explicit else scale * scale, kappa=kappa,
+    d11, d12, d22 = stread_tensor(u, centered=explicit, s2=1.0 if explicit else scale * scale, kappa=kappa,
                                   diffusion=diffusion)
     if not explicit:
         T = 0.5 * (radius * scale) ** 2
@@ -365,9 +365,9 @@ def stread(rgb_lin, radius=300.0, attachment=2.0, steps=4, kappa=1e4, scale=1.0,
             e = uc.copy() if init == "image" else stread_project(np.full_like(uc, float(is_max)), uc, is_max)
             if explicit:
                 for _ in range(nit):
-                    gxe, gye = _centred(e)
+                    gxe, gye = _centered(e)
                     qx, qy = d11 * gxe + d12 * gye, d12 * gxe + d22 * gye
-                    div = _centred(qx)[0] + _centred(qy)[1]
+                    div = _centered(qx)[0] + _centered(qy)[1]
                     e = stread_project(e + dt * (div - lam * (e - uc)), uc, is_max)
             else:
                 for _ in range(steps):

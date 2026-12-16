@@ -802,11 +802,15 @@ void gui_init(dt_iop_module_t *self)
   // STRESS-AD
   g->box_stread = self->widget = dt_gui_vbox();
   slider = dt_bauhaus_slider_from_params(self, "stread_attachment");
-  dt_bauhaus_slider_set_soft_range(slider, 0.0f, 10.0f);
+  // above about 3 the envelopes collapse onto the image and the gray step
+  // degenerates (white, or black and white with enhance shadows)
+  dt_bauhaus_slider_set_soft_range(slider, 0.0f, 4.0f);
   dt_bauhaus_slider_set_digits(slider, 2);
   gtk_widget_set_tooltip_text(slider, _("pull of the envelopes towards the image over the diffusion time:\n"
-                                        "low values keep them near white and black (global),\n"
-                                        "high values make them follow the image closely (local)"));
+                                        "low values keep them near white and black (close to a global tone curve),\n"
+                                        "higher values give stronger local contrast;\n"
+                                        "above about 3 the envelopes collapse onto the image and the result\n"
+                                        "turns white, or black and white with enhance shadows"));
   slider = dt_bauhaus_slider_from_params(self, "stread_steps");
   gtk_widget_set_tooltip_text(slider, _("implicit time steps over the diffusion time"));
   slider = dt_bauhaus_slider_from_params(self, "stread_sigma");

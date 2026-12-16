@@ -43,7 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-DT_MODULE_INTROSPECTION(1, dt_iop_c2g_params_t)
+DT_MODULE_INTROSPECTION(2, dt_iop_c2g_params_t)
 
 typedef enum dt_iop_c2g_method_t
 {
@@ -51,6 +51,7 @@ typedef enum dt_iop_c2g_method_t
   C2G_GLOBAL_RTCPD = 1, // $DESCRIPTION: "global (Lu/Xu/Jia)"
   C2G_GLOBAL_GCS = 2,   // $DESCRIPTION: "global (GcsDecolor)"
   C2G_GRADIENT = 3,     // $DESCRIPTION: "gradient (Farup)"
+  C2G_STRESS_AD = 4,    // $DESCRIPTION: "STRESS-AD (anisotropic diffusion)"
 } dt_iop_c2g_method_t;
 
 typedef enum dt_iop_c2g_encoding_t
@@ -96,6 +97,10 @@ typedef struct dt_iop_c2g_params_t
   dt_iop_c2g_metric_t grad_metric;       // $DEFAULT: DT_C2G_METRIC_DIN99 $DESCRIPTION: "color metric"
   dt_iop_c2g_magnitude_t grad_magnitude; // $DEFAULT: DT_C2G_MAGNITUDE_LAMBDA1 $DESCRIPTION: "gradient magnitude"
   dt_iop_c2g_diffusion_t grad_diffusion; // $DEFAULT: DT_C2G_DIFFUSION_ANISOTROPIC $DESCRIPTION: "diffusion"
+  // version 2: STRESS-AD; radius, enhance_shadows and encoding are shared with STRESS
+  float stread_attachment;        // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 2.0 $DESCRIPTION: "attachment"
+  int stread_steps;               // $MIN: 1 $MAX: 20 $DEFAULT: 4 $DESCRIPTION: "time steps"
+  float stread_sigma;             // $MIN: 0.0 $MAX: 20.0 $DEFAULT: 0.0 $DESCRIPTION: "smoothing"
 } dt_iop_c2g_params_t;
 
 typedef dt_iop_c2g_params_t dt_iop_c2g_data_t;
@@ -118,7 +123,7 @@ typedef enum dt_iop_c2g_estimate_state_t
 typedef struct dt_iop_c2g_gui_data_t
 {
   GtkWidget *method, *encoding;
-  GtkWidget *box_stress, *box_global, *box_gradient;
+  GtkWidget *box_envelope, *box_stress, *box_stread, *box_global, *box_gradient;
   GtkWidget *weights[3];
   GtkWidget *estimate;
   dt_iop_c2g_estimate_state_t estimate_state; // under gui lock
@@ -139,8 +144,8 @@ const char **description(dt_iop_module_t *self)
 {
   return dt_iop_set_description(self,
                                 _("convert color to gray while keeping color contrast\n"
-                                  "STRESS, global mixing (Lu/Xu/Jia, GcsDecolor) or\n"
-                                  "gradient-domain diffusion (Farup 2018)"),
+                                  "STRESS, STRESS-AD, global mixing (Lu/Xu/Jia,\n"
+                                  "GcsDecolor) or gradient-domain diffusion (Farup 2018)"),
                                 _("creative"), _("linear, RGB, scene-referred"),
                                 _("non-linear, RGB"), _("linear, RGB, gray"));
 }
@@ -165,6 +170,54 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 static inline gboolean _is_global(const dt_iop_c2g_method_t m)
 {
   return m == C2G_GLOBAL_RTCPD || m == C2G_GLOBAL_GCS;
+}
+
+/* methods that solve a diffusion over the whole image (not tiled) */
+static inline gboolean _is_whole_image(const dt_iop_c2g_method_t m)
+{
+  return m == C2G_GRADIENT || m == C2G_STRESS_AD;
+}
+
+int legacy_params(dt_iop_module_t *self,
+                  const void *const old_params,
+                  const int old_version,
+                  void **new_params,
+                  int32_t *new_params_size,
+                  int *new_version)
+{
+  typedef struct dt_iop_c2g_params_v2_t
+  {
+    int method;
+    float strength;
+    int encoding;
+    float radius;
+    int samples, iterations;
+    int enhance_shadows;
+    float weights[3];
+    float grad_strength, grad_sigma;
+    int grad_iterations;
+    float grad_radius;
+    int grad_metric, grad_magnitude, grad_diffusion;
+    float stread_attachment;
+    int stread_steps;
+    float stread_sigma;
+  } dt_iop_c2g_params_v2_t;
+
+  if(old_version == 1)
+  {
+    // version 1 is version 2 without the STRESS-AD fields
+    const size_t v1_size = offsetof(dt_iop_c2g_params_v2_t, stread_attachment);
+    dt_iop_c2g_params_v2_t *n = malloc(sizeof(dt_iop_c2g_params_v2_t));
+    memcpy(n, old_params, v1_size);
+    n->stread_attachment = 2.0f;
+    n->stread_steps = 4;
+    n->stread_sigma = 0.0f;
+    *new_params = n;
+    *new_params_size = sizeof(dt_iop_c2g_params_v2_t);
+    *new_version = 2;
+    return 0;
+  }
+  return 1;
 }
 
 /* buffer pixels per full-resolution pixel of the module input */
@@ -200,10 +253,10 @@ void commit_params(dt_iop_module_t *self,
 {
   memcpy(piece->data, p1, sizeof(dt_iop_c2g_params_t));
   const dt_iop_c2g_data_t *d = piece->data;
-  if(d->method == C2G_GRADIENT)
+  if(_is_whole_image(d->method))
   {
-    // the gradient solver needs the whole image: it cannot be tiled. When
-    // it does not fit the device the pipe falls back to process().
+    // the diffusion solvers need the whole image: they cannot be tiled.
+    // When the image does not fit the device the pipe falls back to process().
     piece->process_tiling_ready = FALSE;
   }
 }
@@ -222,7 +275,7 @@ void modify_roi_in(dt_iop_module_t *self,
   const int fw = MAX(1, (int)(scwidth + 0.5f));
   const int fh = MAX(1, (int)(scheight + 0.5f));
 
-  if(d->method == C2G_GRADIENT)
+  if(_is_whole_image(d->method))
   {
     roi_in->x = 0;
     roi_in->y = 0;
@@ -275,6 +328,27 @@ void tiling_callback(dt_iop_module_t *self,
     tiling->factor = 7.5f;
     tiling->factor_cl = 6.5f;
   }
+  else if(d->method == C2G_STRESS_AD)
+  {
+    // CPU (c2g_stread): in + out 8, encoded RGB 3, D 3, envelope, RHS 2,
+    // gray terms 2, PCG r p q 3, multigrid 8: 30 floats per pixel.
+    // OpenCL (c2g_cl_stread): in + out 8, u 3, D 3, e t nom den 4, PCG 3,
+    // multigrid diagonal, x, r and coarse levels 7: 28 floats per pixel.
+    tiling->factor = 7.5f;
+    tiling->factor_cl = 7.0f;
+  }
+}
+
+static void _stread_params(const dt_iop_c2g_data_t *d, c2g_stread_params_t *tp)
+{
+  c2g_stread_params_init(tp);
+  tp->radius = d->radius;
+  tp->attachment = d->stread_attachment;
+  tp->steps = d->stread_steps;
+  tp->sigma = d->stread_sigma;
+  tp->enhance_shadows = d->enhance_shadows ? 1 : 0;
+  tp->encoding = d->encoding;
+  tp->stride = 4;
 }
 
 static void _gradient_params(const dt_iop_c2g_data_t *d, const float m[3][3], c2g_gradient_params_t *gp)
@@ -377,6 +451,18 @@ void process(dt_iop_module_t *self,
     sp.encoding = d->encoding;
     sp.stride = 4;
     c2g_stress(in, gray, roi, &sp);
+  }
+  else if(d->method == C2G_STRESS_AD)
+  {
+    c2g_stread_params_t tp;
+    _stread_params(d, &tp);
+    if(c2g_stread(in, gray, roi, &tp, NULL))
+    {
+      dt_control_log(_("color to gray: out of memory"));
+      memcpy(gray, Y, sizeof(float) * nin);
+    }
+    dt_print(DT_DEBUG_PERF, "[c2g] STRESS-AD %dx%d scale %.4f: %d PCG iterations, residual %.2e",
+             wi, hi, scale, tp.iterations, tp.residual);
   }
   else
   {
@@ -522,6 +608,20 @@ int process_cl(dt_iop_module_t *self,
     return err == -1 ? CL_MEM_OBJECT_ALLOCATION_FAILURE : err;
   }
 
+  if(d->method == C2G_STRESS_AD)
+  {
+    c2g_stread_params_t tp;
+    _stread_params(d, &tp);
+    const _c2g_dtcl_t ctx = { devid, gd->kernel_grad };
+    const c2g_cl_backend_t B = { (void *)&ctx, _dtcl_alloc, _dtcl_release, _dtcl_write, _dtcl_read, _dtcl_run };
+    const float scale = _buffer_scale(piece, roi_in);
+    const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
+    err = c2g_cl_stread(&B, dev_in, dev_out, W, H, wo, ho, dx, dy, scale, &tp, yrow, strength, NULL);
+    dt_print(DT_DEBUG_PERF, "[c2g] STRESS-AD (OpenCL) %dx%d scale %.4f: %d PCG iterations, residual %.2e",
+             W, H, scale, tp.iterations, tp.residual);
+    return err == -1 ? CL_MEM_OBJECT_ALLOCATION_FAILURE : err;
+  }
+
   // STRESS
   cl_mem dev_enc = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 3 * W * H);
   cl_mem dev_cos = dt_opencl_alloc_device_buffer(devid, sizeof(float) * C2G_STRESS_ANGLE_PRIME);
@@ -644,7 +744,9 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 
   if(!w || w == g->method)
   {
+    gtk_widget_set_visible(g->box_envelope, p->method == C2G_STRESS || p->method == C2G_STRESS_AD);
     gtk_widget_set_visible(g->box_stress, p->method == C2G_STRESS);
+    gtk_widget_set_visible(g->box_stread, p->method == C2G_STRESS_AD);
     gtk_widget_set_visible(g->box_global, _is_global(p->method));
     gtk_widget_set_visible(g->box_gradient, p->method == C2G_GRADIENT);
     // the gradient method integrates L*: the RGB encoding does not apply
@@ -682,15 +784,34 @@ void gui_init(dt_iop_module_t *self)
 
   GtkWidget *main_box = self->widget;
 
-  // STRESS
-  g->box_stress = self->widget = dt_gui_vbox();
+  // STRESS and STRESS-AD: envelopes
+  g->box_envelope = self->widget = dt_gui_vbox();
   slider = dt_bauhaus_slider_from_params(self, "radius");
   dt_bauhaus_slider_set_soft_range(slider, 10.0f, 1000.0f);
   dt_bauhaus_slider_set_format(slider, " px");
-  gtk_widget_set_tooltip_text(slider, _("sampling radius in full-resolution pixels"));
+  gtk_widget_set_tooltip_text(slider, _("extent of the envelopes in full-resolution pixels:\n"
+                                        "STRESS sampling radius, STRESS-AD diffusion length\n"
+                                        "(total time radius²/2)"));
+  dt_bauhaus_toggle_from_params(self, "enhance_shadows");
+
+  // STRESS: sampling
+  g->box_stress = self->widget = dt_gui_vbox();
   dt_bauhaus_slider_from_params(self, "samples");
   dt_bauhaus_slider_from_params(self, "iterations");
-  dt_bauhaus_toggle_from_params(self, "enhance_shadows");
+
+  // STRESS-AD
+  g->box_stread = self->widget = dt_gui_vbox();
+  slider = dt_bauhaus_slider_from_params(self, "stread_attachment");
+  dt_bauhaus_slider_set_soft_range(slider, 0.0f, 10.0f);
+  dt_bauhaus_slider_set_digits(slider, 2);
+  gtk_widget_set_tooltip_text(slider, _("pull of the envelopes towards the image over the diffusion time:\n"
+                                        "low values keep them near white and black (global),\n"
+                                        "high values make them follow the image closely (local)"));
+  slider = dt_bauhaus_slider_from_params(self, "stread_steps");
+  gtk_widget_set_tooltip_text(slider, _("implicit time steps over the diffusion time"));
+  slider = dt_bauhaus_slider_from_params(self, "stread_sigma");
+  dt_bauhaus_slider_set_format(slider, " px");
+  gtk_widget_set_tooltip_text(slider, _("smoothing of the structure tensor, full-resolution pixels"));
 
   // global
   g->box_global = self->widget = dt_gui_vbox();
@@ -727,7 +848,7 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_combobox_from_params(self, "grad_diffusion");
 
   self->widget = main_box;
-  dt_gui_box_add(self->widget, g->box_stress, g->box_global, g->box_gradient);
+  dt_gui_box_add(self->widget, g->box_envelope, g->box_stress, g->box_stread, g->box_global, g->box_gradient);
 
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _preview_pipe_finished);
 }

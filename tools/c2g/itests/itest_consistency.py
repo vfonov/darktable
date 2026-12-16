@@ -26,6 +26,7 @@ CASES = {
     "rtcpd": dict(method="rtcpd", weights=(0.2, 0.5, 0.3)),
     "stress": dict(method="stress"),
     "gradient": dict(method="gradient"),
+    "stread": dict(method="stread"),
 }
 # limits on the effect difference (L*/100) between scales; STRESS is per-pixel
 # random sampling, so its noise is compared after a 2 px blur. STRESS also has
@@ -33,7 +34,7 @@ CASES = {
 # downscaled data (measured: full-size darker by 0.2-0.6 L* on average, 2 px
 # blurred MAD 0.006-0.011, 8 px blurred 0.005-0.009). That is the method, not
 # the port (GEGL has no notion of scale at all), so its limit is wider.
-LIMITS = {"rtcpd": (0.003, None), "gradient": (0.006, None), "stress": (None, 0.015)}
+LIMITS = {"rtcpd": (0.003, None), "gradient": (0.006, None), "stress": (None, 0.015), "stread": (0.006, None)}
 
 
 def L(img):
@@ -43,7 +44,7 @@ def L(img):
 class TestConsistency(unittest.TestCase):
     report = REPORT
     cases = CASES
-    methods = ("rtcpd", "stress", "gradient")
+    methods = ("rtcpd", "stress", "gradient", "stread")
     export_kw = {}
 
     @classmethod

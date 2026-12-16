@@ -16,9 +16,9 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-/* Host side of the OpenCL gradient (Farup) method: the sequence of kernels
- * of data/kernels/c2g.cl that reproduces c2g_gradient() (implicit solver) of
- * c2g_core.h step by step. It talks to OpenCL only through the backend
+/* Host side of the OpenCL gradient (Farup) and STRESS-AD methods: the
+ * sequences of kernels of data/kernels/c2g.cl that reproduce c2g_gradient()
+ * and c2g_stread() (implicit solvers) of c2g_core.h step by step. It talks to OpenCL only through the backend
  * below, so the darktable module (src/iop/c2g.c, dt_opencl_*) and the test
  * tool (tools/c2g/cltest/c2g_clrun.c, plain OpenCL) run the same code.
  *
@@ -57,6 +57,14 @@ enum
   C2G_K_CLIP,
   C2G_K_DOT,
   C2G_K_OUT,
+  C2G_K_SA_ENCODE,
+  C2G_K_SA_TENSOR,
+  C2G_K_SA_INIT,
+  C2G_K_SA_RHS,
+  C2G_K_SA_PROJECT,
+  C2G_K_SA_ACCUM,
+  C2G_K_SA_OUT,
+  C2G_K_SA_STORE,
   C2G_K_COUNT
 };
 
@@ -65,7 +73,9 @@ static const char *const c2g_cl_kernel_names[C2G_K_COUNT]
         "c2g_grad_op",     "c2g_mg_diag0",    "c2g_mg_assemble1", "c2g_mg_coarsen", "c2g_mg_smooth0",
         "c2g_mg_smooth_st", "c2g_mg_resid0",  "c2g_mg_resid_st",  "c2g_mg_restrict", "c2g_mg_prolong",
         "c2g_vfill",       "c2g_vcopy",       "c2g_vsub",         "c2g_vaxpy2",     "c2g_vxpby",
-        "c2g_vstep",       "c2g_vclip",       "c2g_vdot",         "c2g_grad_out" };
+        "c2g_vstep",       "c2g_vclip",       "c2g_vdot",         "c2g_grad_out",   "c2g_stread_encode",
+        "c2g_stread_tensor", "c2g_stread_init", "c2g_stread_rhs", "c2g_stread_project", "c2g_stread_accum",
+        "c2g_stread_out",  "c2g_stread_store" };
 
 /* local size and maximum number of work groups of the dot product: fixed so
  * the summation order does not depend on the device */
@@ -536,6 +546,146 @@ C2G_INLINE int c2g_cl_gradient(const c2g_cl_backend_t *B, void *dev_in, void *de
   }
 fail:
   c2g_cl_free(B, &t);
+  c2g_cl_mg_free(B, &mg);
+  c2g_cl_fields_free(B, &F);
+  return err;
+}
+
+/* ---- STRESS-AD ------------------------------------------------------------ */
+
+/* c2g_stread's encoded planes (u, 3 w h floats) and D (in F) from the RGBA
+ * input; F->c0 and F->b stay NULL */
+C2G_INLINE int c2g_cl_stread_fields(const c2g_cl_backend_t *B, void *dev_in, const int w, const int h,
+                                    const float scale, const c2g_stread_params_t *p, void **u, c2g_cl_fields_t *F)
+{
+  const size_t n = (size_t)w * h;
+  void *sm = NULL, *tmp = NULL, *kw = NULL;
+  float *weights = NULL;
+  int err = 0;
+  memset(F, 0, sizeof(*F));
+  F->w = w;
+  F->h = h;
+  *u = NULL;
+  if((err = c2g_cl_alloc(B, u, 3 * n))) goto fail;
+  {
+    const int enc = p->encoding;
+    C2G_RUN(B, C2G_K_SA_ENCODE, w, h, C2G_ARG(dev_in), C2G_ARG(*u), C2G_ARG(w), C2G_ARG(h), C2G_ARG(enc));
+  }
+  /* tensor from u, or from its Gaussian blur (c2g__gauss_blur per plane) */
+  void *src = *u;
+  const float sigma_px = p->sigma * scale;
+  if(sigma_px > 0.1f)
+  {
+    int r = 0;
+    weights = c2g__gauss_weights(sigma_px, &r);
+    if(!weights)
+    {
+      err = -1;
+      goto fail;
+    }
+    if((err = c2g_cl_alloc(B, &kw, 2 * r + 1)) || (err = c2g_cl_alloc(B, &tmp, n))
+       || (err = c2g_cl_alloc(B, &sm, 3 * n))
+       || (err = B->write(B->ctx, kw, weights, sizeof(float) * (2 * r + 1))))
+      goto fail;
+    const int horiz = 0, vert = 1, zero = 0;
+    for(int c = 0; c < 3; c++)
+    {
+      C2G_RUN(B, C2G_K_BLUR, w, h, C2G_ARG(*u), C2G_ARG(tmp), C2G_ARG(w), C2G_ARG(h), C2G_ARG(kw), C2G_ARG(r),
+              C2G_ARG(horiz), C2G_ARG(c), C2G_ARG(zero));
+      C2G_RUN(B, C2G_K_BLUR, w, h, C2G_ARG(tmp), C2G_ARG(sm), C2G_ARG(w), C2G_ARG(h), C2G_ARG(kw), C2G_ARG(r),
+              C2G_ARG(vert), C2G_ARG(zero), C2G_ARG(c));
+    }
+    src = sm;
+  }
+  if((err = c2g_cl_alloc(B, &F->d11, n)) || (err = c2g_cl_alloc(B, &F->d12, n))
+     || (err = c2g_cl_alloc(B, &F->d22, n)))
+    goto fail;
+  {
+    const float s2 = scale * scale, kappa = p->kappa;
+    const int iso = p->diffusion;
+    C2G_RUN(B, C2G_K_SA_TENSOR, w, h, C2G_ARG(src), C2G_ARG(F->d11), C2G_ARG(F->d12), C2G_ARG(F->d22),
+            C2G_ARG(w), C2G_ARG(h), C2G_ARG(s2), C2G_ARG(kappa), C2G_ARG(iso));
+  }
+fail:
+  free(weights);
+  c2g_cl_free(B, &kw);
+  c2g_cl_free(B, &tmp);
+  c2g_cl_free(B, &sm);
+  if(err)
+  {
+    c2g_cl_free(B, u);
+    c2g_cl_fields_free(B, F);
+  }
+  return err;
+}
+
+/* c2g_stread, implicit solver, on the device; arguments as c2g_cl_gradient.
+ * env (tests, optional): device buffer of 6 w h floats receiving E_max R, G,
+ * B then E_min R, G, B. Sets p->iterations and p->residual. */
+C2G_INLINE int c2g_cl_stread(const c2g_cl_backend_t *B, void *dev_in, void *dev_out, const int w, const int h,
+                             const int wo, const int ho, const int dx, const int dy, const float scale,
+                             c2g_stread_params_t *p, const float yrow[4], const float strength, void *env)
+{
+  const size_t n = (size_t)w * h;
+  c2g_cl_fields_t F;
+  c2g_cl_mg_t mg;
+  memset(&mg, 0, sizeof(mg));
+  void *u = NULL, *e = NULL, *t = NULL, *nom = NULL, *den = NULL;
+  int err = c2g_cl_stread_fields(B, dev_in, w, h, scale, p, &u, &F);
+  if(err) return err;
+  p->iterations = 0;
+  p->residual = 0.0;
+  const int steps = p->steps > 0 ? p->steps : 1;
+  const double rb = (double)p->radius * (scale > 0.0f ? scale : 1.0f);
+  const double T = 0.5 * rb * rb;
+  const float tau = (float)(T / steps), a = T > 0.0 ? p->attachment / steps : 0.0f;
+  if((err = c2g_cl_alloc(B, &e, n)) || (err = c2g_cl_alloc(B, &t, n)) || (err = c2g_cl_alloc(B, &nom, n))
+     || (err = c2g_cl_alloc(B, &den, n)))
+    goto fail;
+  if(T > 0.0 && (err = c2g_cl_mg_build(B, &mg, &F, 1.0f + a, tau))) goto fail;
+  {
+    const float zero = 0.0f;
+    C2G_RUN(B, C2G_K_FILL, w, h, C2G_ARG(nom), C2G_ARG(w), C2G_ARG(h), C2G_ARG(zero));
+    C2G_RUN(B, C2G_K_FILL, w, h, C2G_ARG(den), C2G_ARG(w), C2G_ARG(h), C2G_ARG(zero));
+  }
+  const int from_image = p->init == C2G_STREAD_INIT_IMAGE, enhance = p->enhance_shadows;
+  for(int is_max = 1; is_max >= 0; is_max--)
+    for(int c = 0; c < 3; c++)
+    {
+      C2G_RUN(B, C2G_K_SA_INIT, w, h, C2G_ARG(e), C2G_ARG(u), C2G_ARG(w), C2G_ARG(h), C2G_ARG(c),
+              C2G_ARG(is_max), C2G_ARG(from_image));
+      for(int s = 0; T > 0.0 && s < steps; s++)
+      {
+        C2G_RUN(B, C2G_K_SA_RHS, w, h, C2G_ARG(e), C2G_ARG(u), C2G_ARG(t), C2G_ARG(w), C2G_ARG(h), C2G_ARG(c),
+                C2G_ARG(a));
+        int it = 0;
+        double res = 0.0;
+        if((err = c2g_cl_pcg_run(B, &mg, t, e, p->max_iter, p->tol, &it, &res))) goto fail;
+        p->iterations += it;
+        if(res > p->residual) p->residual = res;
+        C2G_RUN(B, C2G_K_SA_PROJECT, w, h, C2G_ARG(e), C2G_ARG(u), C2G_ARG(w), C2G_ARG(h), C2G_ARG(c),
+                C2G_ARG(is_max));
+      }
+      if(env)
+      {
+        const int plane = (is_max ? 0 : 3) + c;
+        C2G_RUN(B, C2G_K_SA_STORE, w, h, C2G_ARG(e), C2G_ARG(env), C2G_ARG(w), C2G_ARG(h), C2G_ARG(plane));
+      }
+      C2G_RUN(B, C2G_K_SA_ACCUM, w, h, C2G_ARG(e), C2G_ARG(u), C2G_ARG(nom), C2G_ARG(den), C2G_ARG(w),
+              C2G_ARG(h), C2G_ARG(c), C2G_ARG(is_max), C2G_ARG(enhance));
+    }
+  {
+    const float yr[4] = { yrow[0], yrow[1], yrow[2], 0.0f };
+    const int enc = p->encoding;
+    C2G_RUN(B, C2G_K_SA_OUT, wo, ho, C2G_ARG(dev_in), C2G_ARG(nom), C2G_ARG(den), C2G_ARG(dev_out), C2G_ARG(w),
+            C2G_ARG(wo), C2G_ARG(ho), C2G_ARG(dx), C2G_ARG(dy), C2G_ARG(enc), C2G_ARG(yr), C2G_ARG(strength));
+  }
+fail:
+  c2g_cl_free(B, &den);
+  c2g_cl_free(B, &nom);
+  c2g_cl_free(B, &t);
+  c2g_cl_free(B, &e);
+  c2g_cl_free(B, &u);
   c2g_cl_mg_free(B, &mg);
   c2g_cl_fields_free(B, &F);
   return err;

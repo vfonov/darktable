@@ -49,9 +49,11 @@ METHODS = {
     "stress": dict(method="stress", radius=150),
     "stress_enh": dict(method="stress", radius=60, samples=6, iterations=20, enhance_shadows=1),
     "gradient": dict(method="gradient"),
+    "stread": dict(method="stread", radius=60),
+    "stread_enh": dict(method="stread", radius=60, enhance_shadows=1, stread_sigma=2.0),
 }
 TOL = 1e-4
-# gradient method (user decision): mean < 1e-4, p99.9 < 1e-3, max < 5e-3
+# gradient and STRESS-AD (user decision): mean < 1e-4, p99.9 < 1e-3, max < 5e-3
 GRAD_TOL = (1e-4, 1e-3, 5e-3)
 PROC_RE = re.compile(r"processed `c2g' on (\w+)")
 LINES = []
@@ -140,7 +142,7 @@ class TestDarktable(OpenCLCase):
                     + "export s: " + " ".join(f"{k} {v:.1f}" for k, v in times.items()) + "\n")
                 with self.subTest(image=name, method=mtag):
                     self.assertEqual(where["nvidia"], "GPU", "c2g did not run on the GPU")
-                    if mtag.startswith("gradient"):
+                    if mtag.startswith(("gradient", "stread")):
                         self.assertLess(d.mean(), GRAD_TOL[0])
                         self.assertLess(np.percentile(d, 99.9), GRAD_TOL[1])
                         self.assertLess(d.max(), GRAD_TOL[2])
@@ -155,8 +157,9 @@ class TestDarktable(OpenCLCase):
 
 
 class TestGradientFallback(OpenCLCase):
-    """With 200 MB of device memory (resourcelevel=mini) the gradient method
-    does not fit the GPU and cannot tile: darktable runs the CPU path."""
+    """With 200 MB of device memory (resourcelevel=mini) the gradient and
+    STRESS-AD methods do not fit the GPU and cannot tile: darktable runs the
+    CPU path."""
 
     def test_fallback(self):
         raw = os.path.join(dtcli.RAWS, "DSCF5411.RAF")
@@ -166,17 +169,20 @@ class TestGradientFallback(OpenCLCase):
         col, _ = dtcli.export(raw, x0, os.path.join(self.dir, "fb_color.tif"), width=2400, hq=False)
         src = os.path.join(self.dir, "fb_color_lin.tif")
         tifffile.imwrite(src, col[..., :3].astype(np.float32))
-        x = xmp.c2g_xmp(os.path.join(self.dir, "fb_gradient.xmp"), auto_presets_applied=True, method="gradient")
-        cpu, _ = dtcli.export(src, x, os.path.join(self.dir, "fb_cpu.tif"), opencl=False)
-        conf = DEVICES["nvidia"]["conf"] + ("resourcelevel=mini",)
-        gpu, log = dtcli.export(src, x, os.path.join(self.dir, "fb_mini.tif"), opencl=True, extra_conf=conf,
-                                debug=("perf",))
-        where = ",".join(sorted(set(PROC_RE.findall(log)))) or "?"
-        d = np.abs(cpu[..., :3] - gpu[..., :3])
-        LINES.append(f"fallback   DSCF5411  gradient 2400px resourcelevel=mini: c2g ran on {where}, "
-                     f"cpu-mini max {d.max():.2e} mean {d.mean():.2e}\n")
-        self.assertEqual(where, "CPU")
-        self.assertLess(d.mean(), 1e-4)
+        for method in ("gradient", "stread"):
+            x = xmp.c2g_xmp(os.path.join(self.dir, f"fb_{method}.xmp"), auto_presets_applied=True, method=method)
+            cpu, _ = dtcli.export(src, x, os.path.join(self.dir, f"fb_{method}_cpu.tif"), opencl=False)
+            conf = DEVICES["nvidia"]["conf"] + ("resourcelevel=mini",)
+            gpu, log = dtcli.export(src, x, os.path.join(self.dir, f"fb_{method}_mini.tif"), opencl=True,
+                                    extra_conf=conf, debug=("perf",))
+            where = ",".join(sorted(set(PROC_RE.findall(log)))) or "?"
+            d = np.abs(cpu[..., :3] - gpu[..., :3])
+            LINES.append(f"fallback   DSCF5411  {method} 2400px resourcelevel=mini: c2g ran on {where}, "
+                         f"cpu-mini max {d.max():.2e} mean {d.mean():.2e}\n")
+            with self.subTest(method=method):
+                self.assertEqual(where, "CPU")
+                self.assertLess(d.mean(), 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

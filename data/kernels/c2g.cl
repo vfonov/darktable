@@ -273,6 +273,39 @@ c2g_grad_blur(global const float *in, global float *out, const int w, const int 
   out[pout * n + (size_t)y * w + x] = s;
 }
 
+/* c2g__tensor_eig: eigenvalues l1 >= l2 >= 0 and the principal eigenvector
+ * (unaligned sign) of the structure tensor */
+static inline void c2g_tensor_eig(const float s11, const float s12, const float s22, float *l1, float *l2,
+                                  float *e1x, float *e1y)
+{
+  const float disc = sqrt((s11 - s22) * (s11 - s22) + 4.0f * s12 * s12);
+  *l1 = fmax(0.5f * (s11 + s22 + disc), 0.0f);
+  *l2 = fmax(0.5f * (s11 + s22 - disc), 0.0f);
+  const float th = 0.5f * atan2(2.0f * s12, s11 - s22);
+  *e1x = cos(th);
+  *e1y = sin(th);
+}
+
+/* c2g__diffusion_tensor: D = E diag(d(l1 s2), d(l2 s2)) E^T, e2 = (-e1y, e1x) */
+static inline void c2g_diffusion_tensor(const float l1, const float l2, const float e1x, const float e1y,
+                                        const float s2, const float kappa, const int dform, const int iso,
+                                        float *d11, float *d12, float *d22)
+{
+  if(iso)
+  {
+    *d11 = 1.0f;
+    *d12 = 0.0f;
+    *d22 = 1.0f;
+    return;
+  }
+  const float a1 = fmax(l1 * s2, 0.0f), a2 = fmax(l2 * s2, 0.0f);
+  const float da = 1.0f / (1.0f + kappa * (dform ? a1 * a1 : a1));
+  const float db = 1.0f / (1.0f + kappa * (dform ? a2 * a2 : a2));
+  *d11 = da * e1x * e1x + db * e1y * e1y;
+  *d12 = (da - db) * e1x * e1y;
+  *d22 = da * e1y * e1y + db * e1x * e1x;
+}
+
 /* c2g_gradient_fields, second loop: structure tensor, V and D */
 kernel void
 c2g_grad_fields(global const float *m, global const float *c0, global float *vx, global float *vy,
@@ -301,11 +334,8 @@ c2g_grad_fields(global const float *m, global const float *c0, global float *vx,
   }
   global const float *ls = m + 3 * n;
   const float glx = mx ? ls[k + 1] - ls[k] : 0.0f, gly = my ? ls[k + w] - ls[k] : 0.0f;
-  const float disc = sqrt((s11 - s22) * (s11 - s22) + 4.0f * s12 * s12);
-  const float l1 = fmax(0.5f * (s11 + s22 + disc), 0.0f);
-  const float l2 = fmax(0.5f * (s11 + s22 - disc), 0.0f);
-  const float th = 0.5f * atan2(2.0f * s12, s11 - s22);
-  float e1x = cos(th), e1y = sin(th);
+  float l1, l2, e1x, e1y;
+  c2g_tensor_eig(s11, s12, s22, &l1, &l2, &e1x, &e1y);
   if(e1x * glx + e1y * gly < 0.0f)
   {
     e1x = -e1x;
@@ -315,22 +345,12 @@ c2g_grad_fields(global const float *m, global const float *c0, global float *vx,
   const float lx = mx ? c0[k + 1] - c0[k] : 0.0f, ly = my ? c0[k + w] - c0[k] : 0.0f;
   vx[k] = lx + strength * (e1x * mag - dl0);
   vy[k] = ly + strength * (e1y * mag - dl1);
-  if(iso)
-  {
-    d11[k] = 1.0f;
-    d12[k] = 0.0f;
-    d22[k] = 1.0f;
-  }
-  else
-  {
-    /* c2g_dfun on per-full-resolution-pixel eigenvalues */
-    const float a1 = fmax(l1 * s2, 0.0f), a2 = fmax(l2 * s2, 0.0f);
-    const float da = 1.0f / (1.0f + kappa * (dform ? a1 * a1 : a1));
-    const float db = 1.0f / (1.0f + kappa * (dform ? a2 * a2 : a2));
-    d11[k] = da * e1x * e1x + db * e1y * e1y;
-    d12[k] = (da - db) * e1x * e1y;
-    d22[k] = da * e1y * e1y + db * e1x * e1x;
-  }
+  /* eigenvalues per full-resolution pixel */
+  float a11, a12, a22;
+  c2g_diffusion_tensor(l1, l2, e1x, e1y, s2, kappa, dform, iso, &a11, &a12, &a22);
+  d11[k] = a11;
+  d12[k] = a12;
+  d22[k] = a22;
 }
 
 /* (vx, vy) <- D (vx, vy), in place */
@@ -691,4 +711,143 @@ c2g_grad_out(read_only image2d_t in, global const float *c, write_only image2d_t
   const float4 px = read_imagef(in, sampleri, (int2)(i, j));
   const float g = c2g_y_from_lstar(100.0f * c[(size_t)j * w + i]);
   write_imagef(out, (int2)(io, jo), c2g_out(px, g, yrow, strength));
+}
+
+/* ---- STRESS-AD (c2g_stread, implicit solver) ----------------------------- */
+
+/* c2g__stread_project: constraint plus the [0,1] cut that never crosses u */
+static inline float c2g_stread_proj(const float e, const float u, const int is_max)
+{
+  if(is_max)
+  {
+    const float hi = u > 1.0f ? u : 1.0f;
+    return e < u ? u : e > hi ? hi : e;
+  }
+  const float lo = u < 0.0f ? u : 0.0f;
+  return e > u ? u : e < lo ? lo : e;
+}
+
+/* encoded RGB planes u (3 w h floats) */
+kernel void
+c2g_stread_encode(read_only image2d_t in, global float *u, const int w, const int h, const int enc)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= w || j >= h) return;
+  const size_t n = (size_t)w * h, k = (size_t)j * w + i;
+  const float4 px = read_imagef(in, sampleri, (int2)(i, j));
+  u[k] = c2g_enc(enc, px.x);
+  u[n + k] = c2g_enc(enc, px.y);
+  u[2 * n + k] = c2g_enc(enc, px.z);
+}
+
+/* c2g__stread_tensor, forward differences: D from the 3 planes of u */
+kernel void
+c2g_stread_tensor(global const float *u, global float *d11, global float *d12, global float *d22, const int w,
+                  const int h, const float s2, const float kappa, const int iso)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= w || j >= h) return;
+  const size_t n = (size_t)w * h, k = (size_t)j * w + i;
+  const int mx = i + 1 < w, my = j + 1 < h;
+  float s11 = 0.0f, s12 = 0.0f, s22 = 0.0f;
+  for(int c = 0; c < 3; c++)
+  {
+    global const float *uc = u + c * n;
+    const float dx = mx ? uc[k + 1] - uc[k] : 0.0f, dy = my ? uc[k + w] - uc[k] : 0.0f;
+    s11 += dx * dx;
+    s12 += dx * dy;
+    s22 += dy * dy;
+  }
+  float l1, l2, e1x, e1y, a11, a12, a22;
+  c2g_tensor_eig(s11, s12, s22, &l1, &l2, &e1x, &e1y);
+  c2g_diffusion_tensor(l1, l2, e1x, e1y, s2, kappa, 1, iso, &a11, &a12, &a22);
+  d11[k] = a11;
+  d12[k] = a12;
+  d22[k] = a22;
+}
+
+/* start: projected white/black, or u (from_image) */
+kernel void
+c2g_stread_init(global float *e, global const float *u, const int w, const int h, const int c, const int is_max,
+                const int from_image)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= w || j >= h) return;
+  const size_t k = (size_t)j * w + i;
+  const float uc = u[c * (size_t)w * h + k];
+  e[k] = from_image ? uc : c2g_stread_proj(is_max ? 1.0f : 0.0f, uc, is_max);
+}
+
+/* right-hand side t = e + a u */
+kernel void
+c2g_stread_rhs(global const float *e, global const float *u, global float *t, const int w, const int h,
+               const int c, const float a)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= w || j >= h) return;
+  const size_t k = (size_t)j * w + i;
+  t[k] = e[k] + a * u[c * (size_t)w * h + k];
+}
+
+kernel void
+c2g_stread_project(global float *e, global const float *u, const int w, const int h, const int c,
+                   const int is_max)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= w || j >= h) return;
+  const size_t k = (size_t)j * w + i;
+  e[k] = c2g_stread_proj(e[k], u[c * (size_t)w * h + k], is_max);
+}
+
+/* squared terms of c2g__stress_gray, accumulated over the channels in order */
+kernel void
+c2g_stread_accum(global const float *e, global const float *u, global float *nom, global float *den,
+                 const int w, const int h, const int c, const int is_max, const int enhance)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= w || j >= h) return;
+  const size_t k = (size_t)j * w + i;
+  const float uc = u[c * (size_t)w * h + k];
+  if(is_max)
+    den[k] += (uc - e[k]) * (uc - e[k]);
+  else
+  {
+    const float a = enhance ? uc - e[k] : uc;
+    nom[k] += a * a;
+  }
+}
+
+/* gray = dec(|nom| / (|nom| + |den|)), blended with the luminance, cropped */
+kernel void
+c2g_stread_out(read_only image2d_t in, global const float *nom, global const float *den,
+               write_only image2d_t out, const int w, const int wo, const int ho, const int dx, const int dy,
+               const int enc, const float4 yrow, const float strength)
+{
+  const int io = get_global_id(0);
+  const int jo = get_global_id(1);
+  if(io >= wo || jo >= ho) return;
+  const int i = io + dx, j = jo + dy;
+  const size_t k = (size_t)j * w + i;
+  const float4 px = read_imagef(in, sampleri, (int2)(i, j));
+  const float nm = sqrt(nom[k]), dn = sqrt(den[k]);
+  const float sum = nm + dn;
+  const float g = c2g_dec(enc, sum > 0.0f ? nm / sum : 0.5f);
+  write_imagef(out, (int2)(io, jo), c2g_out(px, g, yrow, strength));
+}
+
+/* tests: envelope e into plane `plane` of env */
+kernel void
+c2g_stread_store(global const float *e, global float *env, const int w, const int h, const int plane)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= w || j >= h) return;
+  const size_t k = (size_t)j * w + i;
+  env[plane * (size_t)w * h + k] = e[k];
 }

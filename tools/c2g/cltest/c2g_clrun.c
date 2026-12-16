@@ -6,16 +6,19 @@
  *
  * usage: c2g_clrun PLATFORM METHOD in.raw out.raw [key=value ...]
  *   PLATFORM  cpu | substring of the OpenCL platform name (e.g. "Portable", "NVIDIA")
- *   METHOD    global | stress | gradient | gfields | gop | gmg | gvcycle
+ *   METHOD    global | stress | gradient | gfields | gop | gmg | gvcycle | stread | senv | stensor
  *   raw files: int32 width, int32 height, then float32 RGBA rows; the g*
  *   stage dumps write the same header followed by float32 planes:
  *     gfields  c0 vx vy d11 d12 d22 b
  *     gop      (I + tau G^T D G) x, then dot(x, x) and dot(x, Ax)
  *     gmg      level-0 diagonal, then the 9-coefficient stencils of levels 1..
  *     gvcycle  one V-cycle applied to a fixed right-hand side
+ *     senv     STRESS-AD envelopes E_max R G B, E_min R G B
+ *     stensor  STRESS-AD diffusion tensor d11 d12 d22
  *   gop, gmg and gvcycle use the CPU fields on every platform.
  *   keys: enc, strength, w0 w1 w2 (global); radius samples iterations enhance scale (stress);
  *         metric sigma gstrength gradius steps eq3 iso kappa dform scale (gradient);
+ *         attachment ssteps ssigma sinit siso skappa, with radius enhance enc scale (stread);
  *         y0 y1 y2 (luminance row, default Rec.709 D65 Y)
  */
 #define CL_TARGET_OPENCL_VERSION 120
@@ -83,6 +86,7 @@ typedef struct opts_t
   int enc, samples, iterations, enhance;
   float strength, w[3], radius, scale, yrow[3];
   c2g_gradient_params_t gp;
+  c2g_stread_params_t tp;
 } opts_t;
 
 static void write_flat(const char *p, const float *b, int w, int h, size_t count)
@@ -93,6 +97,47 @@ static void write_flat(const char *p, const float *b, int w, int h, size_t count
   fwrite(&h, 4, 1, f);
   fwrite(b, sizeof(float), count, f);
   fclose(f);
+}
+
+static int is_stread(const char *method)
+{
+  return !strcmp(method, "stread") || !strcmp(method, "senv") || !strcmp(method, "stensor");
+}
+
+/* STRESS-AD parameters from the shared keys */
+static c2g_stread_params_t stread_params(const opts_t *o)
+{
+  c2g_stread_params_t tp = o->tp;
+  tp.radius = o->radius;
+  tp.enhance_shadows = o->enhance;
+  tp.encoding = o->enc;
+  tp.stride = 4;
+  return tp;
+}
+
+/* CPU STRESS-AD dumps: senv (6 planes) or stensor (3 planes) */
+static size_t cpu_stread_dump(const char *method, const float *in, float *out, int W, int H, const opts_t *o)
+{
+  const size_t n = (size_t)W * H;
+  c2g_stread_params_t tp = stread_params(o);
+  if(!strcmp(method, "senv"))
+  {
+    float *gray = malloc(sizeof(float) * n);
+    if(c2g_stread(in, gray, (c2g_roi_t){ W, H, 0.0f, 0.0f, o->scale }, &tp, out)) die("stread", 0);
+    printf("pcg_iterations=%d residual=%.3g\n", tp.iterations, tp.residual);
+    free(gray);
+    return 6 * n;
+  }
+  /* stensor: as c2g_stread computes D */
+  float *u = malloc(sizeof(float) * 3 * n);
+  for(size_t k = 0; k < n; k++)
+    for(int c = 0; c < 3; c++) u[c * n + k] = c2g_encode(tp.encoding, in[4 * k + c]);
+  const float sigma_px = tp.sigma * o->scale;
+  if(sigma_px > 0.1f)
+    for(int c = 0; c < 3; c++) c2g__gauss_blur(u + c * n, u + c * n, W, H, sigma_px);
+  c2g__stread_tensor(u, 3, W, H, 0, o->scale * o->scale, tp.kappa, tp.diffusion, out, out + n, out + 2 * n);
+  free(u);
+  return 3 * n;
 }
 
 static int is_stage(const char *method)
@@ -223,6 +268,12 @@ static void cpu_run(const char *method, const float *in, float *out, int W, int 
     c2g_gradient_params_t gp = o->gp;
     if(c2g_gradient(in, gray, (c2g_roi_t){ W, H, 0.0f, 0.0f, o->scale }, &gp)) die("gradient", 0);
     printf("pcg_iterations=%d residual=%.3g\n", gp.iterations, gp.residual);
+  }
+  else if(!strcmp(method, "stread"))
+  {
+    c2g_stread_params_t tp = stread_params(o);
+    if(c2g_stread(in, gray, (c2g_roi_t){ W, H, 0.0f, 0.0f, o->scale }, &tp, NULL)) die("stread", 0);
+    printf("pcg_iterations=%d residual=%.3g\n", tp.iterations, tp.residual);
   }
   else
   {
@@ -420,7 +471,7 @@ static size_t cl_run(const char *platform, const char *method, const float *in, 
   const size_t gws[2] = { (size_t)W, (size_t)H };
   size_t count = 0;
 
-  if(!strcmp(method, "gradient") || is_stage(method))
+  if(!strcmp(method, "gradient") || is_stage(method) || is_stread(method))
   {
     clb_t cb = { ctx, q, { 0 } };
     for(int i = 0; i < C2G_K_COUNT; i++)
@@ -431,6 +482,37 @@ static size_t cl_run(const char *platform, const char *method, const float *in, 
     const c2g_cl_backend_t B = { &cb, clb_alloc, clb_release, clb_write, clb_read, clb_run };
     if(is_stage(method))
       count = cl_stage(&B, dev_in, method, in, out, W, H, o);
+    else if(is_stread(method))
+    {
+      c2g_stread_params_t tp = stread_params(o);
+      const float yr[4] = { o->yrow[0], o->yrow[1], o->yrow[2], 0.0f };
+      const size_t n = (size_t)W * H;
+      if(!strcmp(method, "stensor"))
+      {
+        void *u = NULL;
+        c2g_cl_fields_t F;
+        CK(c2g_cl_stread_fields(&B, dev_in, W, H, o->scale, &tp, &u, &F));
+        CK(B.read(B.ctx, F.d11, out, sizeof(float) * n));
+        CK(B.read(B.ctx, F.d12, out + n, sizeof(float) * n));
+        CK(B.read(B.ctx, F.d22, out + 2 * n, sizeof(float) * n));
+        c2g_cl_free(&B, &u);
+        c2g_cl_fields_free(&B, &F);
+        count = 3 * n;
+      }
+      else
+      {
+        void *env = NULL;
+        if(!strcmp(method, "senv")) CK(c2g_cl_alloc(&B, &env, 6 * n));
+        CK(c2g_cl_stread(&B, dev_in, dev_out, W, H, W, H, 0, 0, o->scale, &tp, yr, o->strength, env));
+        printf("pcg_iterations=%d residual=%.3g\n", tp.iterations, tp.residual);
+        if(env)
+        {
+          CK(B.read(B.ctx, env, out, sizeof(float) * 6 * n));
+          c2g_cl_free(&B, &env);
+          count = 6 * n;
+        }
+      }
+    }
     else
     {
       c2g_gradient_params_t gp = o->gp;
@@ -536,7 +618,8 @@ int main(int argc, char **argv)
 {
   if(argc < 5)
   {
-    fprintf(stderr, "usage: c2g_clrun PLATFORM global|stress|gradient|gfields|gop|gmg|gvcycle in.raw out.raw "
+    fprintf(stderr, "usage: c2g_clrun PLATFORM global|stress|gradient|gfields|gop|gmg|gvcycle|stread|senv|stensor "
+                    "in.raw out.raw "
                     "[key=value ...]\n");
     return 2;
   }
@@ -545,6 +628,7 @@ int main(int argc, char **argv)
                .yrow = { 0.2126729f, 0.7151522f, 0.0721750f } };
   c2g_gradient_params_init(&o.gp, c2g_srgb_to_xyz_d65);
   o.gp.stride = 4;
+  c2g_stread_params_init(&o.tp);
   for(int i = 5; i < argc; i++)
   {
     char key[32];
@@ -569,6 +653,12 @@ int main(int argc, char **argv)
     else if(!strcmp(key, "iso")) o.gp.diffusion = (int)v;
     else if(!strcmp(key, "kappa")) o.gp.kappa = v;
     else if(!strcmp(key, "dform")) o.gp.dform = (int)v;
+    else if(!strcmp(key, "attachment")) o.tp.attachment = v;
+    else if(!strcmp(key, "ssteps")) o.tp.steps = (int)v;
+    else if(!strcmp(key, "ssigma")) o.tp.sigma = v;
+    else if(!strcmp(key, "sinit")) o.tp.init = (int)v;
+    else if(!strcmp(key, "siso")) o.tp.diffusion = (int)v;
+    else if(!strcmp(key, "skappa")) o.tp.kappa = v;
     else die("unknown option", i);
   }
   int W, H;
@@ -579,6 +669,8 @@ int main(int argc, char **argv)
   if(!strcmp(argv[1], "cpu"))
   {
     if(is_stage(argv[2])) count = cpu_stage(argv[2], in, out, W, H, &o);
+    else if(!strcmp(argv[2], "senv") || !strcmp(argv[2], "stensor"))
+      count = cpu_stread_dump(argv[2], in, out, W, H, &o);
     else cpu_run(argv[2], in, out, W, H, &o);
   }
   else

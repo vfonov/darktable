@@ -46,3 +46,22 @@ CPU 48-53 s.
 - always `--configdir tools/depthfocus/work/dt-config --cachedir
   tools/depthfocus/work/dt-config/cache`: a throwaway configdir under
   /app (/tmp is cleaned), never the real library or cache.
+- install a build to `tools/depthfocus/work/install` (`cmake --install
+  build-container --prefix /app/tools/depthfocus/work/install`) rather
+  than over the prefix the build was configured with: darktable finds
+  its plugins relative to the executable.
+- GUI tests run on a private Xvfb display (`tools/depthfocus/work/gui/`),
+  not on `$DISPLAY`, which is forwarded.
+
+## Debug and test switches of the module
+
+- `DT_DEPTHFOCUS_DEPTH=depth.pfm` replaces the estimated depth of every
+  image with a z-depth grid in metres (single-channel PFM, any size; it is
+  stretched over the module input). The depth is then never out of date.
+- `DT_DEPTHFOCUS_FPX=<pixels>` gives the pinhole focal length in pixels
+  of the module input for such a depth, when the image has no EXIF focal
+  length.
+- preference `plugins/darkroom/depthfocus/estimate_on_export` (darkroom >
+  modules, default off): an export with no up-to-date depth estimates it
+  first; otherwise the module leaves the image unchanged and logs
+  `[depthfocus] image N: no up-to-date depth, module skipped`.

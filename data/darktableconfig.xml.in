@@ -1802,6 +1802,13 @@
     <longdescription>whether to show built-in presets first before user's presets in presets menu.</longdescription>
   </dtconfig>
   <dtconfig prefs="darkroom" section="modules">
+    <name>plugins/darkroom/depthfocus/estimate_on_export</name>
+    <type>bool</type>
+    <default>false</default>
+    <shortdescription>depth focus: estimate depth on export if missing</shortdescription>
+    <longdescription>when an image with the depth focus module is exported without an up-to-date depth map, estimate the depth first. otherwise the module leaves the image unchanged and logs a warning. estimating the depth can take minutes without a GPU.</longdescription>
+  </dtconfig>
+  <dtconfig prefs="darkroom" section="modules">
     <name>plugins/darkroom/hide_default_presets</name>
     <type>bool</type>
     <default>false</default>

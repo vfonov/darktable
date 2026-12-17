@@ -105,6 +105,7 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {20.5f }, "enlargecanvas", 0},
   { {21.0f }, "clipping", 0},
   { {21.5f }, "toneequal", 0},
+  { {21.6f }, "depthfocus", 0},
   { {21.7f }, "crop", 0},
   { {21.9f }, "overlay", 0},
   { {22.0f }, "graduatednd", 0},
@@ -216,6 +217,8 @@ const dt_iop_order_entry_t v30_order[] = {
   { {23.0f }, "tonemap", 0},
   { {24.0f }, "toneequal", 0},       // last module that need enlarged
                                      // roi_in
+  { {24.2f }, "depthfocus", 0},      // refocusing: needs an enlarged roi_in and the
+                                     // uncropped image
   { {24.5f }, "crop", 0},            // should go after all modules
                                      // that may need a wider roi_in
   { {25.0f }, "graduatednd", 0},
@@ -340,6 +343,8 @@ const dt_iop_order_entry_t v50_order[] = {
   { {23.0f }, "tonemap", 0},
   { {24.0f }, "toneequal", 0},       // last module that need enlarged
                                      // roi_in
+  { {24.2f }, "depthfocus", 0},      // refocusing: needs an enlarged roi_in and the
+                                     // uncropped image
   { {24.5f }, "crop", 0},            // should go after all modules
                                      // that may need a wider roi_in
   { {25.0f }, "graduatednd", 0},
@@ -465,6 +470,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 28.0f }, "mask_manager", 0},
   { { 28.0f }, "tonemap", 0},
   { { 28.0f }, "toneequal", 0},       // last module that need enlarged roi_in
+  { { 28.0f }, "depthfocus", 0},      // refocusing: needs an enlarged roi_in and the uncropped image
   { { 28.0f }, "crop", 0},            // should go after all modules
                                       // that may need a wider roi_in
   { { 28.0f }, "graduatednd", 0},
@@ -592,6 +598,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 28.0f }, "mask_manager", 0},
   { { 28.0f }, "tonemap", 0},
   { { 28.0f }, "toneequal", 0},       // last module that need enlarged roi_in
+  { { 28.0f }, "depthfocus", 0},      // refocusing: needs an enlarged roi_in and the uncropped image
   { { 28.0f }, "crop", 0},            // should go after all modules
                                       // that may need a wider roi_in
   { { 28.0f }, "graduatednd", 0},
@@ -773,6 +780,7 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   _insert_before_after(iop_order_list, "demosaic", "demosaicscale", FALSE);
   _insert_before_after(iop_order_list, "colorbalance", "colorharmonizer", TRUE);
   _insert_before_after(iop_order_list, "colisa", "c2g", TRUE);
+  _insert_before_after(iop_order_list, "crop", "depthfocus", TRUE);
 }
 
 static dt_iop_order_t _ioppr_get_default_iop_order_version(const dt_imgid_t imgid)

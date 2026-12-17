@@ -185,6 +185,10 @@ add_iop(rasterfile "rasterfile.c")
 add_iop(satcurvergb "satcurvergb.c")
 add_iop(c2g "c2g.c")
 
+if(USE_AI)
+  add_iop(depthfocus "depthfocus.c")
+endif(USE_AI)
+
 if(Rsvg2_FOUND)
   add_iop(watermark "watermark.c")
 endif(Rsvg2_FOUND)

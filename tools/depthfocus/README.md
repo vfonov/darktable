@@ -36,8 +36,8 @@ into a darktable models directory: a folder per model with the ONNX files
 and a `config.json` that darktable needs, so install with the script rather
 than by copying files.
 
-    # into your darktable models directory, then pick the model in
-    # preferences > AI (task "depth")
+    # into your darktable models directory; the module lists it in
+    # "depth model"
     tools/depthfocus/install_model.sh --models-dir ~/.local/share/darktable/models --copy depthpro
 
     # into a throwaway test configdir (default tools/depthfocus/work/dt-config);
@@ -55,8 +55,17 @@ The script header lists which export file becomes which model file.
 
 The models directory is `~/.local/share/darktable/models` unless the hidden
 darktablerc key `plugins/ai/models_path` says otherwise (there is no GUI
-field for it). If no depth model is selected in preferences > AI, the first
-installed one is activated on first use and logged with `-d ai`.
+field for it).
+
+The model is chosen in the module ("depth model", above "estimate depth"),
+not in preferences > AI: the list holds every installed depth model, and
+the choice applies to the next estimation of any image and to exports that
+estimate (darktablerc key `plugins/darkroom/depthfocus/model`). Until a
+model is chosen there, or when the chosen one is no longer installed, the
+module uses UniDepth V2 (large, then base, then small) and otherwise the
+first installed depth model. The active "depth" model in preferences > AI
+is not used. A depth already estimated keeps its model until it is
+recomputed; the status line says so when it differs from the selection.
 
 ## Using the module
 

@@ -62,13 +62,13 @@ typedef struct dt_depth_map_t
   double seconds;             // inference time
 } dt_depth_map_t;
 
-/* id of the active model of task "depth" (g_free it); with none
-   selected, the first installed depth model becomes the active one. NULL
-   if no depth model is installed */
-char *dt_depth_active_model(void);
+/* ids of the installed models of task "depth" (g_free them,
+   g_list_free_full), UniDepth first and larger first: the head is the
+   default model when the user chose none */
+GList *dt_depth_models(void);
 
-/* load the given model (NULL: the active model of task "depth") with the
-   configured execution provider. NULL if no model or loading failed */
+/* load the given model with the configured execution provider. NULL if
+   no model id or loading failed */
 dt_depth_context_t *dt_depth_load(dt_ai_environment_t *env,
                                   const char *model_id);
 void dt_depth_free(dt_depth_context_t *ctx);

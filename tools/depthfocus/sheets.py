@@ -57,6 +57,7 @@ WORK = os.path.join(HERE, "work", "sheets")
 OUT = os.path.join(HERE, "report", "sheets")
 CFG = os.path.join(HERE, "work", "dt-config")
 CLI = os.path.join(HERE, "work", "bin", "depthfocus_cli")
+MODEL = "depth-depthpro"  # --model; the validation numbers in README.md are from it
 DT_CLI = os.path.join(HERE, "work", "install", "bin", "darktable-cli")
 
 # subject and floor points as fractions of the image (x, y), chosen by eye
@@ -122,6 +123,7 @@ def darktable(name, xmp, out, width=None, estimate=False, log=None):
     args += ["--core", "--configdir", CFG, "--cachedir", os.path.join(CFG, "cache"),
              "--library", os.path.join(WORK, "library.db"),
              "--conf", "write_sidecar_files=never",
+             "--conf", "plugins/darkroom/depthfocus/model=" + MODEL,
              "--conf", "plugins/darkroom/depthfocus/estimate_on_export=" + ("true" if estimate else "false"),
              "-d", "ai", "-d", "perf"]
     t0 = time.time()
@@ -450,14 +452,17 @@ def write_index(results, preview):
 
 
 def main():
+    global MODEL
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--images", nargs="+", default=list(SCENES))
     ap.add_argument("--width", type=int, default=1800)
     ap.add_argument("--no-full", action="store_true", help="skip the full-size preview check")
     ap.add_argument("--preview-image", default="DSC00057")
+    ap.add_argument("--model", default=MODEL, help="depth model id (default %(default)s)")
     ap.add_argument("--raws", default=os.environ.get("DEPTHFOCUS_RAWS"),
                     help="folder with the test raws (default $DEPTHFOCUS_RAWS)")
     a = ap.parse_args()
+    MODEL = a.model
     if not a.raws:
         ap.error("--raws or DEPTHFOCUS_RAWS is required")
     for d in ("img", "xmp", "out", "log", "depth"):

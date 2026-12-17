@@ -8,7 +8,7 @@
 # DIR defaults to tools/depthfocus/work/dt-config, a throwaway configdir.
 # --models-dir writes the model folders straight into DIR (for example
 # ~/.local/share/darktable/models, the default when plugins/ai/models_path
-# is empty) and touches no darktablerc; select the model in preferences > AI
+# is empty) and touches no darktablerc; choose the model in the module
 #
 # MODEL is one of
 #   depthpro[-fp16]               Depth Pro, onnx-community/DepthPro-ONNX
@@ -18,9 +18,10 @@
 #
 # models go to DIR/models/<model id>/ (config.json + ONNX files, symlinked
 # unless --copy) and DIR/darktablerc gets plugins/ai/models_path=DIR/models
-# and plugins/ai/enabled=TRUE; the first model installed becomes the active
-# "depth" model unless one is set. run it while darktable is not running on
-# that configdir: darktable rewrites darktablerc on exit.
+# and plugins/ai/enabled=TRUE. run it while darktable is not running on
+# that configdir: darktable rewrites darktablerc on exit. the depth focus
+# module lists every installed depth model and uses UniDepth (largest
+# first) until another one is chosen there.
 #
 # where the files come from (UNIDEPTH_SRC/<vit>/<graph>_<precision>/):
 #   depth-unidepth-v2-small  vits/   ViT-S
@@ -164,16 +165,15 @@ print(*p['ratio_bounds'],*p['pixels_bounds'],p['shape_multiple'])" "$d/model_met
 done
 
 if [ -n "$MODELS_ONLY" ]; then
-  echo "select the depth model in preferences > AI"
+  echo "choose the depth model in the depth focus module"
   exit 0
 fi
 
-# darktablerc: models path, AI enabled, active depth model if none
+# darktablerc: models path, AI enabled
 rc="$CONFIGDIR/darktablerc"
 touch "$rc"
-setkey() {  # setkey KEY VALUE [only-if-unset]
+setkey() {  # setkey KEY VALUE
   if grep -q "^$1=" "$rc"; then
-    if [ "${3:-}" = only-if-unset ] && [ -n "$(grep "^$1=" "$rc" | cut -d= -f2-)" ]; then return; fi
     sed -i "s|^$1=.*|$1=$2|" "$rc"
   else
     echo "$1=$2" >> "$rc"
@@ -181,5 +181,3 @@ setkey() {  # setkey KEY VALUE [only-if-unset]
 }
 setkey plugins/ai/models_path "$MODELS_DIR"
 setkey plugins/ai/enabled true
-setkey plugins/ai/models/active/depth "${installed[0]}" only-if-unset
-echo "active depth model: $(grep '^plugins/ai/models/active/depth=' "$rc" | cut -d= -f2-)"

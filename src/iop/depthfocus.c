@@ -36,6 +36,7 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/ai/depth.h"
+#include "common/ai_models.h"
 #include "common/darktable.h"
 #include "common/imagebuf.h"
 #include "common/mipmap_cache.h"
@@ -66,6 +67,7 @@
 DT_MODULE_INTROSPECTION(1, dt_iop_depthfocus_params_t)
 
 #define CONF_ESTIMATE_ON_EXPORT "plugins/darkroom/depthfocus/estimate_on_export"
+#define CONF_MODEL "plugins/darkroom/depthfocus/model"
 #define FOCUS_MIN_M 0.1f      // slider range of the focus distance
 #define FOCUS_MAX_M 1000.0f   // the slider's maximum stands for infinity
 #define MAX_TILT_DEG 15.0     // limit of the 3-point solve
@@ -142,7 +144,7 @@ typedef struct dt_iop_depthfocus_global_data_t
 
 typedef struct dt_iop_depthfocus_gui_data_t
 {
-  GtkWidget *estimate, *status;
+  GtkWidget *model, *estimate, *status;
   GtkWidget *focus, *f_number, *tilt, *swing, *depth_scale;
   GtkWidget *pick_focus, *pick_plane;
   GtkWidget *view[3], *info;   // view: one toggle button per _view_t
@@ -428,7 +430,29 @@ typedef struct _job_t
   int32_t history_end;
   double iop_order;
   dt_hash_t hash;
+  char *model_id;           // NULL: no depth model installed
 } _job_t;
+
+static void _job_free(void *data)
+{
+  _job_t *j = data;
+  g_free(j->model_id);
+  g_free(j);
+}
+
+// the depth model the user chose in the module, or the default (UniDepth
+// first, see dt_depth_models()) when that one is not installed; NULL if
+// none is. g_free it
+static char *_model_choice(void)
+{
+  GList *ids = dt_depth_models();
+  const char *chosen = dt_conf_get_string_const(CONF_MODEL);
+  GList *l = g_list_find_custom(ids, chosen, (GCompareFunc)g_strcmp0);
+  if(!l) l = ids;
+  char *id = l ? g_strdup(l->data) : NULL;
+  g_list_free_full(ids, g_free);
+  return id;
+}
 
 static dt_depth_map_t *_estimate(const _job_t *j, dt_job_t *job, const gint *cancel);
 
@@ -590,9 +614,10 @@ static _depth_entry_t *_depth_for_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_i
     if(!e && dt_conf_get_bool(CONF_ESTIMATE_ON_EXPORT))
     {
       const _job_t j = { .gd = gd, .imgid = imgid, .history_end = 0, .iop_order = self->iop_order,
-                         .hash = hash };
+                         .hash = hash, .model_id = _model_choice() };
       const gint cancel = 0;
       dt_depth_map_t *map = _estimate(&j, NULL, &cancel);
+      g_free(j.model_id);
       if(map)
       {
         _depth_replace(gd, imgid, map);
@@ -1084,7 +1109,7 @@ static dt_depth_map_t *_estimate(const _job_t *j, dt_job_t *job, const gint *can
     dt_control_job_set_progress(job, 0.2);
   }
   dt_ai_environment_t *env = dt_ai_env_init(NULL);
-  dt_depth_context_t *ctx = env ? dt_depth_load(env, NULL) : NULL;
+  dt_depth_context_t *ctx = env ? dt_depth_load(env, j->model_id) : NULL;
   dt_depth_map_t *map = NULL;
   if(ctx && !_cancelled(job, cancel))
   {
@@ -1100,22 +1125,17 @@ static dt_depth_map_t *_estimate(const _job_t *j, dt_job_t *job, const gint *can
       dt_print(DT_DEBUG_AI, "[depthfocus] estimation failed, retrying on the CPU");
       dt_depth_free(ctx);
       dt_ai_env_set_provider(env, DT_AI_PROVIDER_CPU);
-      ctx = dt_depth_load(env, NULL);
+      ctx = dt_depth_load(env, j->model_id);
       if(ctx) map = dt_depth_estimate(ctx, rgb, gw, gh, 4, f_px_grid, cancel);
     }
   }
   else if(!env)
     dt_control_log(_("depth focus: AI features are disabled, enable them in preferences > AI"));
+  else if(!ctx && j->model_id)
+    dt_control_log(_("depth focus: cannot load the depth model '%s', start darktable with -d ai for details"),
+                   j->model_id);
   else if(!ctx)
-  {
-    char *id = dt_depth_active_model();
-    if(id)
-      dt_control_log(_("depth focus: cannot load the depth model '%s', start darktable with -d ai for details"),
-                     id);
-    else
-      dt_control_log(_("depth focus: no depth model, install one and select it in preferences > AI"));
-    g_free(id);
-  }
+    dt_control_log(_("depth focus: no depth model, install one in preferences > AI"));
   dt_depth_free(ctx);
   if(env) dt_ai_env_destroy(env);
   dt_free_align(rgb);
@@ -1171,8 +1191,9 @@ static void _start_estimation(dt_iop_module_t *self)
   j->history_end = self->dev->history_end;
   j->iop_order = self->iop_order;
   j->hash = _geometry_hash(self->dev, self->iop_order);
+  j->model_id = _model_choice();
   dt_job_t *job = dt_control_job_create(_estimate_job_run, "depth focus: estimate depth");
-  dt_control_job_set_params(job, j, g_free);
+  dt_control_job_set_params(job, j, _job_free);
   dt_control_job_add_progress(job, _("estimating depth"), TRUE);
   dt_control_add_job(DT_JOB_QUEUE_USER_BG, job);
 }
@@ -1497,8 +1518,12 @@ static void _update_info(dt_iop_module_t *self)
   else
   {
     const gboolean stale = e->map->hash != _geometry_hash(self->dev, self->iop_order);
-    status = g_strdup_printf(_("%s, %.1f s%s"), e->map->model_id, e->map->seconds,
-                             stale ? _("\ndepth out of date (geometry changed): recompute") : "");
+    char *chosen = _model_choice();
+    const gboolean other = chosen && strcmp(chosen, e->map->model_id);
+    g_free(chosen);
+    status = g_strdup_printf(_("%s, %.1f s%s%s"), e->map->model_id, e->map->seconds,
+                             stale ? _("\ndepth out of date (geometry changed): recompute") : "",
+                             other ? _("\nrecompute to use the selected model") : "");
   }
   gtk_label_set_text(GTK_LABEL(g->status), status);
   g_free(status);
@@ -1556,12 +1581,48 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   _update_info(self);
 }
 
+// list the installed depth models; models can be installed or removed in
+// preferences while the module is open
+static void _models_populate(dt_iop_module_t *self)
+{
+  dt_iop_depthfocus_gui_data_t *g = self->gui_data;
+  GList *ids = dt_depth_models();
+  char *chosen = _model_choice();
+  ++darktable.gui->reset;
+  dt_bauhaus_combobox_clear(g->model);
+  int pos = 0, sel = 0;
+  for(GList *l = ids; l; l = g_list_next(l), pos++)
+  {
+    dt_ai_model_t *m = dt_ai_models_get_by_id(l->data);
+    dt_bauhaus_combobox_add_full(g->model, m && m->name ? m->name : l->data, DT_BAUHAUS_COMBOBOX_ALIGN_LEFT,
+                                 g_strdup(l->data), g_free, TRUE);
+    dt_ai_model_free(m);
+    if(!g_strcmp0(l->data, chosen)) sel = pos;
+  }
+  if(!ids) dt_bauhaus_combobox_add_full(g->model, _("none installed"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT,
+                                        NULL, NULL, FALSE);
+  dt_bauhaus_combobox_set(g->model, sel);
+  gtk_widget_set_sensitive(g->model, ids != NULL);
+  --darktable.gui->reset;
+  g_free(chosen);
+  g_list_free_full(ids, g_free);
+}
+
+static void _model_changed(GtkWidget *widget, dt_iop_module_t *self)
+{
+  if(darktable.gui->reset) return;
+  const char *id = dt_bauhaus_combobox_get_data(widget);
+  if(id) dt_conf_set_string(CONF_MODEL, id);
+  _update_info(self);
+}
+
 void gui_update(dt_iop_module_t *self)
 {
   dt_iop_depthfocus_gui_data_t *g = self->gui_data;
   const dt_iop_depthfocus_params_t *p = self->params;
   dt_bauhaus_slider_set(g->focus, _focus_to_slider(p->focus_inv));
   g->npoints = 0;
+  _models_populate(self);
   gui_changed(self, NULL, NULL);
 }
 
@@ -1575,7 +1636,11 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
 {
   dt_iop_depthfocus_gui_data_t *g = self->gui_data;
   if(!in && g->pick != _PICK_NONE) _set_pick(self, _PICK_NONE);
-  if(in) _update_info(self);
+  if(in)
+  {
+    _models_populate(self);
+    _update_info(self);
+  }
 }
 
 // a multi-line label that wraps to the panel width (as imageop.c:3279);
@@ -1595,10 +1660,16 @@ void gui_init(dt_iop_module_t *self)
   self->widget = dt_gui_vbox();
 
   // depth
+  g->model = dt_bauhaus_combobox_new(self);
+  dt_bauhaus_widget_set_label(g->model, NULL, N_("depth model"));
+  gtk_widget_set_tooltip_text(g->model, _("the model the next depth estimation uses, for every image.\n"
+                                          "install models in preferences > AI"));
+  g_signal_connect(G_OBJECT(g->model), "value-changed", G_CALLBACK(_model_changed), self);
+  dt_gui_box_add(self->widget, g->model);
   g->estimate = dt_iop_button_new(self, N_("estimate depth"), G_CALLBACK(_estimate_clicked), FALSE, 0, 0,
                                   NULL, 0, self->widget);
-  gtk_widget_set_tooltip_text(g->estimate, _("estimate the depth of the whole image with the active\n"
-                                             "depth model (preferences > AI); runs in the background"));
+  gtk_widget_set_tooltip_text(g->estimate, _("estimate the depth of the whole image with the selected\n"
+                                             "depth model; runs in the background"));
   g->status = _wrapping_label();
   dt_gui_box_add(self->widget, g->status);
 

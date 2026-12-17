@@ -54,6 +54,7 @@
 #define DF_ALLOC(bytes) dt_alloc_aligned(bytes)
 #define DF_FREE(ptr) dt_free_align(ptr)
 #include "iop/depthfocus_core.h"
+#include "iop/depthfocus_cl.h"
 
 #include <gtk/gtk.h>
 #include <glib/gstdio.h>
@@ -135,6 +136,7 @@ typedef struct dt_iop_depthfocus_global_data_t
   GMutex lock;
   GList *entries;           // most recently used first
   GHashTable *running;      // image ids with an estimation job
+  int kernels[DT_DEPTHFOCUS_CL_COUNT];   // see depthfocus_cl.h
 } dt_iop_depthfocus_global_data_t;
 
 typedef struct dt_iop_depthfocus_gui_data_t
@@ -486,11 +488,16 @@ void tiling_callback(dt_iop_module_t *self,
   // depth, ellipses and blur 5, renderer 31 (layer coordinate, color,
   // ellipses, composite, source, source ellipses, pull-push fill 7,
   // blurred layer, distance), pyramid level buffers about 13 / 3:
-  // about 52 floats, 13 times the 4-float input
+  // about 52 floats, 13 times the 4-float input.
+  // OpenCL (depthfocus_cl.h), on the device: input and output images 8,
+  // input, depth, ellipses and result buffers 13, renderer 32 (layer
+  // coordinate, color, composite, source, source ellipses, blurred layer,
+  // distance and its 3 integer scratch planes), pull-push pyramid of two
+  // float4 planes about 11, blur levels 13: about 77 floats
   tiling->factor = 13.0f;
-  tiling->factor_cl = 13.0f;
+  tiling->factor_cl = 19.5f;
   tiling->maxbuf = 1.75f;   // pull-push fill, 7 floats per pixel
-  tiling->maxbuf_cl = 1.75f;
+  tiling->maxbuf_cl = 1.0f; // float4 planes
   tiling->overhead = 0;
   tiling->overlap = _margin(piece->data, piece, roi_in);
   tiling->align = 1;
@@ -547,21 +554,27 @@ static void _mask(const dt_iop_depthfocus_data_t *d, const dt_depthfocus_lens_t 
     }
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+// the GUI view: anything but the image only in the darkroom's full pipe
+static _view_t _view(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe)
 {
-  const dt_iop_depthfocus_data_t *d = piece->data;
+  _view_t view = _VIEW_IMAGE;
+  dt_iop_depthfocus_gui_data_t *g = self->gui_data;
+  if(g && self->dev->gui_attached && dt_pipe_is_full(pipe))
+  {
+    dt_iop_gui_enter_critical_section(self);
+    view = g->view_mode;
+    dt_iop_gui_leave_critical_section(self);
+  }
+  return view;
+}
+
+// the depth to render with, or NULL if there is none up to date (logged)
+static _depth_entry_t *_depth_for_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece)
+{
   dt_iop_depthfocus_global_data_t *gd = self->global_data;
   dt_dev_pixelpipe_t *pipe = piece->pipe;
   const dt_imgid_t imgid = pipe->image.id;
   const gboolean is_export = pipe->type & DT_DEV_PIXELPIPE_EXPORT;
-
-  if(!dt_iop_have_required_input_format(4, self, piece->colors, ivoid, ovoid, roi_in, roi_out))
-    return;
 
   _depth_entry_t *e = _depth_acquire(gd, imgid);
   // the darkroom uses a stale depth until the user recomputes it, and its
@@ -591,81 +604,165 @@ void process(dt_iop_module_t *self,
       e = NULL;
     }
   }
+  if(!e && is_export)
+    dt_print(DT_DEBUG_ALWAYS, "[depthfocus] image %d: no up-to-date depth, module skipped", imgid);
+  return e;
+}
+
+// buffers of one run, on the host
+typedef struct _run_t
+{
+  dt_depthfocus_lens_t L;
+  dt_depthfocus_render_t R;
+  float *depth;             // z-depth, depth scale applied
+  float *ell;               // blur ellipses, 3 per pixel
+  float *sd;                // signed blur diameter
+  float fx0, fy0, step;
+  double W, H;
+} _run_t;
+
+static void _run_free(_run_t *r)
+{
+  dt_free_align(r->depth);
+  dt_free_align(r->ell);
+  dt_free_align(r->sd);
+}
+
+/* depth on the buffer, refined along the edges of the input (RGBA on the
+   host), its blur ellipses and the renderer settings. FALSE if out of
+   memory or the focus has no real image (logged) */
+static gboolean _prepare(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const _depth_entry_t *e,
+                         const float *const in, const dt_iop_roi_t *const roi_in, _run_t *r)
+{
+  const dt_iop_depthfocus_data_t *d = piece->data;
+  dt_iop_depthfocus_global_data_t *gd = self->global_data;
+  const dt_depth_map_t *map = e->map;
+  const int w = roi_in->width, h = roi_in->height;
+  const size_t n = (size_t)w * h;
+  memset(r, 0, sizeof(*r));
+  r->W = (double)piece->buf_in.width * piece->iscale;
+  r->H = (double)piece->buf_in.height * piece->iscale;
+  r->step = _step(piece, roi_in);
+  r->fx0 = roi_in->x * r->step;
+  r->fy0 = roi_in->y * r->step;
+  const double W = r->W, H = r->H;
+  const float step = r->step;
+
+  if(!_lens(d, &piece->pipe->image, map, W, H, &r->L))
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[depthfocus] focus distance has no real image");
+    return FALSE;
+  }
+  r->depth = dt_alloc_align_float(n);
+  r->ell = dt_alloc_align_float(3 * n);
+  r->sd = dt_alloc_align_float(n);
+  float *conf = dt_alloc_align_float(n);
+  if(!r->depth || !r->ell || !r->sd || !conf)
+  {
+    dt_free_align(conf);
+    _run_free(r);
+    return FALSE;
+  }
+
+  dt_depthfocus_sample_grid(map->depth, map->width, map->height, (float)W, (float)H, r->fx0, r->fy0, step, w,
+                            h, 1, r->depth);
+  dt_depthfocus_sample_grid(map->confidence, map->width, map->height, (float)W, (float)H, r->fx0, r->fy0, step,
+                            w, h, 0, conf);
+  const int radius = (int)lroundf(d->edge_refine * 0.004f * fmaxf(W, H) / step);
+  dt_depthfocus_refine_depth(in, conf, w, h, radius, 1e-3f, r->depth);
+  dt_free_align(conf);
+
+  dt_depthfocus_blur_map(&r->L, r->depth, d->depth_scale, w, h, r->fx0, r->fy0, step, r->ell, r->sd);
+  for(size_t i = 0; i < n; i++) r->depth[i] *= d->depth_scale;
+
+  dt_depthfocus_render_t *R = &r->R;
+  R->width = w;
+  R->height = h;
+  R->layers = d->quality;
+  _layer_range(gd, (_depth_entry_t *)e, d->depth_scale, &R->inv_near, &R->inv_far);
+  R->blades = d->blades;
+  R->blade_rotation = d->blade_rotation * M_PI / 180.0f;
+  R->cat_eye = d->cat_eye;
+  R->frame_x0 = r->fx0;
+  R->frame_y0 = r->fy0;
+  R->frame_step = step;
+  R->frame_cx = 0.5f * W;
+  R->frame_cy = 0.5f * H;
+  R->frame_half_diag = 0.5f * hypot(W, H);
+  R->highlight_boost = d->highlight_boost;
+  R->highlight_threshold = d->highlight_threshold;
+  R->max_diameter = d->max_blur * fmaxf(W, H) / step;
+  return TRUE;
+}
+
+// raster mask from the run's depth, cropped to roi_out
+static void _raster_mask(dt_dev_pixelpipe_iop_t *piece, const _run_t *r, const dt_iop_roi_t *const roi_in,
+                         const dt_iop_roi_t *const roi_out)
+{
+  const dt_iop_depthfocus_data_t *d = piece->data;
+  if(d->mask_mode == DT_DEPTHFOCUS_MASK_OFF || !dt_iop_is_raster_mask_stored(piece, _mask_id))
+  {
+    g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(_mask_id));
+    return;
+  }
+  const int w = roi_in->width, h = roi_in->height;
+  const int ox = roi_out->x - roi_in->x, oy = roi_out->y - roi_in->y;
+  float *mask = dt_alloc_align_float((size_t)roi_out->width * roi_out->height);
+  float *full = dt_alloc_align_float((size_t)w * h);
+  if(mask && full)
+  {
+    _mask(d, &r->L, r->depth, w, h, r->fx0, r->fy0, r->step, full);
+    for(int y = 0; y < roi_out->height; y++)
+      memcpy(mask + (size_t)y * roi_out->width, full + (size_t)(y + oy) * w + ox,
+             sizeof(float) * roi_out->width);
+    g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(_mask_id), mask);
+    mask = NULL;
+  }
+  else
+    g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(_mask_id));
+  dt_free_align(mask);
+  dt_free_align(full);
+}
+
+void process(dt_iop_module_t *self,
+             dt_dev_pixelpipe_iop_t *piece,
+             const void *const ivoid,
+             void *const ovoid,
+             const dt_iop_roi_t *const roi_in,
+             const dt_iop_roi_t *const roi_out)
+{
+  dt_iop_depthfocus_global_data_t *gd = self->global_data;
+  dt_dev_pixelpipe_t *pipe = piece->pipe;
+
+  if(!dt_iop_have_required_input_format(4, self, piece->colors, ivoid, ovoid, roi_in, roi_out))
+    return;
+
+  _depth_entry_t *e = _depth_for_pipe(self, piece);
   if(!e)
   {
-    if(is_export)
-      dt_print(DT_DEBUG_ALWAYS, "[depthfocus] image %d: no up-to-date depth, module skipped", imgid);
     dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
     g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(_mask_id));
     return;
   }
-  const dt_depth_map_t *map = e->map;
 
   const int w = roi_in->width, h = roi_in->height;
   const size_t n = (size_t)w * h;
-  const double W = (double)piece->buf_in.width * piece->iscale;
-  const double H = (double)piece->buf_in.height * piece->iscale;
-  const float step = _step(piece, roi_in);
-  const float fx0 = roi_in->x * step, fy0 = roi_in->y * step;
-
-  dt_depthfocus_lens_t L;
-  const gboolean lens_ok = _lens(d, &pipe->image, map, W, H, &L);
-
-  float *depth = dt_alloc_align_float(n);
-  float *conf = dt_alloc_align_float(n);
-  float *ell = dt_alloc_align_float(3 * n);
-  float *sd = dt_alloc_align_float(n);
-  float *tmp = dt_alloc_align_float(4 * n);
-  if(!depth || !conf || !ell || !sd || !tmp || !lens_ok)
+  _run_t r;
+  float *tmp = NULL;
+  if(!_prepare(self, piece, e, (const float *)ivoid, roi_in, &r) || !(tmp = dt_alloc_align_float(4 * n)))
   {
-    if(!lens_ok) dt_print(DT_DEBUG_ALWAYS, "[depthfocus] focus distance has no real image");
     dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
+    g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(_mask_id));
     goto cleanup;
   }
+  const float *depth = r.depth, *sd = r.sd;
+  dt_depthfocus_render((const float *)ivoid, r.depth, r.ell, &r.R, tmp);
 
-  // depth on the buffer, refined along the image edges
-  dt_depthfocus_sample_grid(map->depth, map->width, map->height, (float)W, (float)H, fx0, fy0, step, w, h,
-                            1, depth);
-  dt_depthfocus_sample_grid(map->confidence, map->width, map->height, (float)W, (float)H, fx0, fy0, step, w,
-                            h, 0, conf);
-  const int radius = (int)lroundf(d->edge_refine * 0.004f * fmaxf(W, H) / step);
-  dt_depthfocus_refine_depth((const float *)ivoid, conf, w, h, radius, 1e-3f, depth);
-
-  dt_depthfocus_blur_map(&L, depth, d->depth_scale, w, h, fx0, fy0, step, ell, sd);
-  for(size_t i = 0; i < n; i++) depth[i] *= d->depth_scale;
-
-  dt_depthfocus_render_t R = { 0 };
-  R.width = w;
-  R.height = h;
-  R.layers = d->quality;
-  _layer_range(gd, e, d->depth_scale, &R.inv_near, &R.inv_far);
-  R.blades = d->blades;
-  R.blade_rotation = d->blade_rotation * M_PI / 180.0f;
-  R.cat_eye = d->cat_eye;
-  R.frame_x0 = fx0;
-  R.frame_y0 = fy0;
-  R.frame_step = step;
-  R.frame_cx = 0.5f * W;
-  R.frame_cy = 0.5f * H;
-  R.frame_half_diag = 0.5f * hypot(W, H);
-  R.highlight_boost = d->highlight_boost;
-  R.highlight_threshold = d->highlight_threshold;
-  R.max_diameter = d->max_blur * fmaxf(W, H) / step;
-  dt_depthfocus_render((const float *)ivoid, depth, ell, &R, tmp);
-
-  // GUI views, full pipe only
-  _view_t view = _VIEW_IMAGE;
-  dt_iop_depthfocus_gui_data_t *g = self->gui_data;
-  if(g && self->dev->gui_attached && dt_pipe_is_full(pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    view = g->view_mode;
-    dt_iop_gui_leave_critical_section(self);
-  }
+  const _view_t view = _view(self, pipe);
   if(view == _VIEW_DEPTH)
   {
     float z_near, log_span;
-    _ramp_range(R.inv_near, R.inv_far, &z_near, &log_span);
+    _ramp_range(r.R.inv_near, r.R.inv_far, &z_near, &log_span);
     DT_OMP_FOR()
     for(size_t i = 0; i < n; i++)
     {
@@ -681,7 +778,7 @@ void process(dt_iop_module_t *self,
     // in focus: blur below the circle of confusion of the depth of field
     // in the info line, or below one pixel at the current zoom if that is
     // larger (sd is in buffer pixels)
-    const float coc = fmaxf((float)(hypot(W, H) / COC_DIAGONAL) / step, 1.0f);
+    const float coc = fmaxf((float)(hypot(r.W, r.H) / COC_DIAGONAL) / r.step, 1.0f);
     DT_OMP_FOR()
     for(size_t i = 0; i < n; i++)
       if(fabsf(sd[i]) < coc)
@@ -701,34 +798,157 @@ void process(dt_iop_module_t *self,
     memcpy((float *)ovoid + (size_t)4 * y * roi_out->width, tmp + 4 * ((size_t)(y + oy) * w + ox),
            sizeof(float) * 4 * roi_out->width);
 
-  // raster mask
-  if(d->mask_mode != DT_DEPTHFOCUS_MASK_OFF && dt_iop_is_raster_mask_stored(piece, _mask_id))
-  {
-    float *mask = dt_alloc_align_float((size_t)roi_out->width * roi_out->height);
-    float *full = dt_alloc_align_float(n);
-    if(mask && full)
-    {
-      _mask(d, &L, depth, w, h, fx0, fy0, step, full);
-      for(int y = 0; y < roi_out->height; y++)
-        memcpy(mask + (size_t)y * roi_out->width, full + (size_t)(y + oy) * w + ox,
-               sizeof(float) * roi_out->width);
-      g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(_mask_id), mask);
-      mask = NULL;
-    }
-    dt_free_align(mask);
-    dt_free_align(full);
-  }
-  else
-    g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(_mask_id));
+  _raster_mask(piece, &r, roi_in, roi_out);
 
 cleanup:
-  dt_free_align(depth);
-  dt_free_align(conf);
-  dt_free_align(ell);
-  dt_free_align(sd);
+  _run_free(&r);
   dt_free_align(tmp);
   _depth_release(gd, e);
 }
+
+#ifdef HAVE_OPENCL
+/* backend of depthfocus_cl.h on darktable's OpenCL wrappers */
+typedef struct _dtcl_t
+{
+  int devid;
+  const int *kernels;
+} _dtcl_t;
+
+static void *_dtcl_alloc(void *c, const size_t bytes)
+{
+  return dt_opencl_alloc_device_buffer(((_dtcl_t *)c)->devid, bytes);
+}
+
+static void _dtcl_release(void *c, void *mem)
+{
+  dt_opencl_release_mem_object(mem);
+}
+
+static int _dtcl_write(void *c, void *mem, const void *host, const size_t bytes)
+{
+  return dt_opencl_write_buffer_to_device(((_dtcl_t *)c)->devid, (void *)host, mem, 0, bytes, TRUE);
+}
+
+static int _dtcl_read(void *c, void *mem, void *host, const size_t bytes)
+{
+  return dt_opencl_read_buffer_from_device(((_dtcl_t *)c)->devid, host, mem, 0, bytes, TRUE);
+}
+
+static int _dtcl_run(void *c, const int kernel, const size_t gx, const size_t gy, const size_t *local,
+                     const int nargs, const dt_depthfocus_cl_arg_t *args)
+{
+  const _dtcl_t *b = c;
+  const int devid = b->devid, k = b->kernels[kernel];
+  for(int i = 0; i < nargs; i++)
+  {
+    const cl_int err = dt_opencl_set_kernel_args(devid, k, i, CLWRAP(args[i].size, args[i].ptr));
+    if(err != CL_SUCCESS) return err;
+  }
+  if(local)
+  {
+    const size_t sizes[2] = { (gx + local[0] - 1) / local[0] * local[0],
+                              (gy + local[1] - 1) / local[1] * local[1] };
+    return dt_opencl_enqueue_kernel_2d_with_local(devid, k, sizes, local);
+  }
+  // 1D kernels index by x only: rounding a height of 1 up would run every
+  // item several times, and "over" or the counters would add up repeatedly
+  const size_t sizes[2] = { ROUNDUPDWD(gx, devid), gy == 1 ? 1 : ROUNDUPDHT(gy, devid) };
+  return dt_opencl_enqueue_kernel_2d(devid, k, sizes);
+}
+
+/* the image view on the device; the depth and in-focus views of the
+   darkroom fall back to process(). The depth refinement and blur map run
+   on the host (2 % of the CPU time at full size), with the input read
+   back as their guide */
+int process_cl(dt_iop_module_t *self,
+               dt_dev_pixelpipe_iop_t *piece,
+               cl_mem dev_in,
+               cl_mem dev_out,
+               const dt_iop_roi_t *const roi_in,
+               const dt_iop_roi_t *const roi_out)
+{
+  dt_iop_depthfocus_global_data_t *gd = self->global_data;
+  const int devid = piece->pipe->devid;
+  if(_view(self, piece->pipe) != _VIEW_IMAGE) return DT_OPENCL_PROCESS_CL;
+
+  const int w = roi_in->width, h = roi_in->height;
+  const size_t n = (size_t)w * h;
+  const int ox = roi_out->x - roi_in->x, oy = roi_out->y - roi_in->y;
+  const size_t origin_out[] = { 0, 0, 0 };
+  const size_t region_out[] = { roi_out->width, roi_out->height, 1 };
+
+  _depth_entry_t *e = _depth_for_pipe(self, piece);
+  if(!e)
+  {
+    g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(_mask_id));
+    const size_t origin_in[] = { ox, oy, 0 };
+    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, origin_in, origin_out, region_out);
+  }
+
+  cl_int err = DT_OPENCL_DEFAULT_ERROR;
+  _run_t r = { 0 };
+  float *in = dt_alloc_align_float(4 * n), *ell4 = dt_alloc_align_float(4 * n);
+  cl_mem dev_buf = NULL, dev_depth = NULL, dev_ell = NULL, dev_res = NULL;
+  if(!in || !ell4) goto cleanup;
+  err = dt_opencl_copy_image_to_host(devid, in, dev_in, w, h, sizeof(float) * 4);
+  if(err != CL_SUCCESS) goto cleanup;
+  if(!_prepare(self, piece, e, in, roi_in, &r))
+  {
+    // as process(): the input unchanged
+    err = CL_SUCCESS;
+    g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(_mask_id));
+    const size_t origin_in[] = { ox, oy, 0 };
+    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, origin_in, origin_out, region_out);
+    goto cleanup;
+  }
+  for(size_t i = 0; i < n; i++)
+  {
+    for(int c = 0; c < 3; c++) ell4[4 * i + c] = r.ell[3 * i + c];
+    ell4[4 * i + 3] = 0.0f;
+  }
+
+  err = DT_OPENCL_DEFAULT_ERROR;
+  dev_buf = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * n);
+  dev_depth = dt_opencl_alloc_device_buffer(devid, sizeof(float) * n);
+  dev_ell = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * n);
+  dev_res = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * roi_out->width * roi_out->height);
+  if(!dev_buf || !dev_depth || !dev_ell || !dev_res) goto cleanup;
+  const size_t origin[] = { 0, 0, 0 };
+  const size_t region[] = { w, h, 1 };
+  err = dt_opencl_enqueue_copy_image_to_buffer(devid, dev_in, dev_buf, origin, region, 0);
+  if(err != CL_SUCCESS) goto cleanup;
+  err = dt_opencl_write_buffer_to_device(devid, r.depth, dev_depth, 0, sizeof(float) * n, TRUE);
+  if(err != CL_SUCCESS) goto cleanup;
+  err = dt_opencl_write_buffer_to_device(devid, ell4, dev_ell, 0, sizeof(float) * 4 * n, TRUE);
+  if(err != CL_SUCCESS) goto cleanup;
+
+  const _dtcl_t ctx = { devid, gd->kernels };
+  const dt_depthfocus_cl_backend_t B = { (void *)&ctx, _dtcl_alloc, _dtcl_release, _dtcl_write, _dtcl_read,
+                                         _dtcl_run };
+  err = dt_depthfocus_cl_render(&B, dev_buf, dev_depth, dev_ell, &r.R, dev_res, roi_out->width,
+                                roi_out->height, ox, oy);
+  if(err != CL_SUCCESS)
+  {
+    if(err == -1) err = DT_OPENCL_DEFAULT_ERROR;
+    goto cleanup;
+  }
+  err = dt_opencl_enqueue_copy_buffer_to_image(devid, dev_res, dev_out, 0, origin_out, region_out);
+  if(err != CL_SUCCESS) goto cleanup;
+
+  _raster_mask(piece, &r, roi_in, roi_out);
+
+cleanup:
+  dt_opencl_release_mem_object(dev_buf);
+  dt_opencl_release_mem_object(dev_depth);
+  dt_opencl_release_mem_object(dev_ell);
+  dt_opencl_release_mem_object(dev_res);
+  dt_free_align(in);
+  dt_free_align(ell4);
+  _run_free(&r);
+  _depth_release(gd, e);
+  return err;
+}
+#endif
 
 void reload_defaults(dt_iop_module_t *self)
 {
@@ -747,6 +967,9 @@ void init_global(dt_iop_module_so_t *self)
   dt_iop_depthfocus_global_data_t *gd = g_new0(dt_iop_depthfocus_global_data_t, 1);
   g_mutex_init(&gd->lock);
   gd->running = g_hash_table_new(g_direct_hash, g_direct_equal);
+  const int program = 55; // depthfocus.cl, from programs.conf
+  for(int k = 0; k < DT_DEPTHFOCUS_CL_COUNT; k++)
+    gd->kernels[k] = dt_opencl_create_kernel(program, dt_depthfocus_cl_kernel_names[k]);
   self->data = gd;
 }
 
@@ -755,6 +978,7 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_iop_depthfocus_global_data_t *gd = self->data;
   g_list_free_full(gd->entries, (GDestroyNotify)_entry_free);
   g_hash_table_destroy(gd->running);
+  for(int k = 0; k < DT_DEPTHFOCUS_CL_COUNT; k++) dt_opencl_free_kernel(gd->kernels[k]);
   g_mutex_clear(&gd->lock);
   g_free(gd);
   self->data = NULL;

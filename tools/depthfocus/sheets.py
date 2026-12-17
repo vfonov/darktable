@@ -2,11 +2,12 @@
 """Contact sheets and consistency checks through darktable (section 6.2,
 6.3 and 6.7 of the specification).
 
-    sheets.py [--images DSC00057 ...] [--width 1800] [--no-full]
+    sheets.py --raws DIR [--images DSC00057 ...] [--width 1800] [--no-full]
 
-  writes report/sheets/index.html; darktable work files go to work/sheets
+  writes report/sheets/index.html; darktable work files go to work/sheets.
+  DIR (default $DEPTHFOCUS_RAWS) holds the test raws named in SCENES
 
-Every render is a darktable-cli export of a raw from /test-images with a
+Every render is a darktable-cli export of a raw from DIR with a
 one-entry history (the depthfocus module; darktable's default modules run
 as usual), on the test configdir and a library of its own. The first
 export of an image estimates the depth (preference estimate_on_export);
@@ -55,7 +56,6 @@ OUT = os.path.join(HERE, "report", "sheets")
 CFG = os.path.join(HERE, "work", "dt-config")
 CLI = os.path.join(HERE, "work", "bin", "depthfocus_cli")
 DT_CLI = os.path.join(HERE, "work", "install", "bin", "darktable-cli")
-IMAGES = "/test-images"
 
 # subject and floor points as fractions of the image (x, y), chosen by eye
 SCENES = {
@@ -446,14 +446,21 @@ def main():
     ap.add_argument("--width", type=int, default=1800)
     ap.add_argument("--no-full", action="store_true", help="skip the full-size preview check")
     ap.add_argument("--preview-image", default="DSC00057")
+    ap.add_argument("--raws", default=os.environ.get("DEPTHFOCUS_RAWS"),
+                    help="folder with the test raws (default $DEPTHFOCUS_RAWS)")
     a = ap.parse_args()
+    if not a.raws:
+        ap.error("--raws or DEPTHFOCUS_RAWS is required")
     for d in ("img", "xmp", "out", "log", "depth"):
         os.makedirs(os.path.join(WORK, d), exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
     for n in a.images:
         link = os.path.join(WORK, "img", SCENES[n]["file"])
+        target = os.path.join(os.path.abspath(a.raws), SCENES[n]["file"])
+        if os.path.lexists(link) and os.readlink(link) != target:
+            os.unlink(link)
         if not os.path.lexists(link):
-            os.symlink(os.path.join(IMAGES, SCENES[n]["file"]), link)
+            os.symlink(target, link)
     results = []
     for n in a.images:
         print(f"{n} ...", flush=True)

@@ -32,26 +32,31 @@ darktable; a build on a system with a current driver behaves as before.
 Measured (Depth Pro fp32, 1536x1024 depth grid, RTX 3090): CUDA 1.7 s,
 CPU 48-53 s.
 
-### Running darktable in the dev container
+### Running darktable for these tests
 
-- `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH` makes the
-  host driver's libraries win over the container's cuda-compat package
-  (`/etc/ld.so.conf.d/00-compat-*.conf`). With cuda-compat, NVIDIA OpenCL
-  crashes in `libnvidia-ptxjitcompiler` and darktable's CUDA check sees a
-  13.4 driver. Removing cuda-compat from the image makes this unnecessary.
-- `DT_ORT_LIBRARY=/home/vfonov/venv/lib/python3.14/site-packages/onnxruntime/capi/libonnxruntime.so.1.32.0`
-  selects the GPU build of ONNX Runtime; darktable's bundled one is
+Paths below are relative to the top of the source tree.
+
+- `DT_ORT_LIBRARY=<path>/libonnxruntime.so.<version>` selects a GPU build
+  of ONNX Runtime (for example the one in a Python `onnxruntime-gpu`
+  install, under `onnxruntime/capi/`); darktable's bundled one is
   CPU-only.
-- `DT_AI_CUDA_ALLOW_MINOR_MISMATCH=1`, see above.
+- `DT_AI_CUDA_ALLOW_MINOR_MISMATCH=1` only where the driver is older than
+  the CUDA runtime, see above.
+- where a `cuda-compat` package shadows the host driver (some CUDA
+  container images, `/etc/ld.so.conf.d/00-compat-*.conf`), put the host
+  driver's library directory first in `LD_LIBRARY_PATH`: with cuda-compat
+  NVIDIA OpenCL crashed in `libnvidia-ptxjitcompiler` and darktable's CUDA
+  check saw the compat driver's version.
 - always `--configdir tools/depthfocus/work/dt-config --cachedir
-  tools/depthfocus/work/dt-config/cache`: a throwaway configdir under
-  /app (/tmp is cleaned), never the real library or cache.
+  tools/depthfocus/work/dt-config/cache`: a throwaway configdir, never
+  the real library or cache.
 - install a build to `tools/depthfocus/work/install` (`cmake --install
-  build-container --prefix /app/tools/depthfocus/work/install`) rather
-  than over the prefix the build was configured with: darktable finds
-  its plugins relative to the executable.
-- GUI tests run on a private Xvfb display (`tools/depthfocus/work/gui/`),
-  not on `$DISPLAY`, which is forwarded.
+  <build dir> --prefix "$PWD/tools/depthfocus/work/install"`) rather than
+  over the prefix the build was configured with: darktable finds its
+  plugins relative to the executable.
+- the test raws are passed with `--raws DIR` or `DEPTHFOCUS_RAWS=DIR`
+  (`sheets.py`, `run_depth_models.py`).
+- GUI tests run on a private Xvfb display, not on the user's `$DISPLAY`.
 
 ## Debug and test switches of the module
 

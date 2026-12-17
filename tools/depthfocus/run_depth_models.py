@@ -1,7 +1,10 @@
 #!/usr/bin/env python
 """Run depth_infer.py for every model/precision/provider on the test images.
 
-    run_depth_models.py [--only cuda|cpu] [--images a,b]
+    run_depth_models.py [--only cuda|cpu] [--images a,b] [--raws DIR]
+
+  --raws (default $DEPTHFOCUS_RAWS): folder with the raw originals of the
+  work/srgb images, for the EXIF focal length the TIFF export drops
 
 Each run is a separate process so its peak RSS is its own. Outputs go to
 work/depth/<image>.<tag>.{pfm,conf.pfm,json}; existing results are skipped.
@@ -17,8 +20,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRGB = os.path.join(HERE, "work", "srgb")
 OUT = os.path.join(HERE, "work", "depth")
 
-# raw originals carry the EXIF the darktable TIFF export drops
-EXIF_SOURCE = {os.path.splitext(os.path.basename(p))[0]: p for p in glob.glob("/test-images/*")}
 
 CONFIGS = {
     "cuda": [
@@ -42,7 +43,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", choices=list(CONFIGS))
     ap.add_argument("--images")
+    ap.add_argument("--raws", default=os.environ.get("DEPTHFOCUS_RAWS"))
     a = ap.parse_args()
+    # raw originals carry the EXIF the darktable TIFF export drops
+    exif_source = ({os.path.splitext(os.path.basename(p))[0]: p for p in glob.glob(os.path.join(a.raws, "*"))}
+                   if a.raws else {})
     os.makedirs(OUT, exist_ok=True)
     images = sorted(glob.glob(os.path.join(SRGB, "*")))
     if a.images:
@@ -63,8 +68,8 @@ def main():
                 cmd = [sys.executable, "-I", os.path.join(HERE, "depth_infer.py"), img, "--out", out,
                        "--model", model, "--dtype", dtype, "--provider", dev,
                        "--runs", "3" if dev == "cuda" else "1", *extra]
-                if name in EXIF_SOURCE:
-                    cmd += ["--exif-from", EXIF_SOURCE[name]]
+                if name in exif_source:
+                    cmd += ["--exif-from", exif_source[name]]
                 print(f"[{tag}] {name}", flush=True)
                 r = subprocess.run(cmd, env=env, capture_output=True, text=True)
                 if r.returncode:

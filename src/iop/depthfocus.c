@@ -23,10 +23,11 @@
  *
  * The depth map is estimated once, on request, from the module's input
  * (the whole image, rendered display-referred as the models expect) and
- * kept in a disk cache with a hash of the geometry modules before this
- * one. The darkroom keeps using a stale depth until the user recomputes
- * it; an export with a stale or missing depth leaves the image unchanged
- * (or estimates the depth first, by preference).
+ * stored next to the image (DSCF5299.RAF.depth, see src/common/ai/depth.c)
+ * with a hash of the geometry modules before this one. The darkroom and
+ * exports keep using a stale depth until the user recomputes it; an export
+ * with no depth leaves the image unchanged (or estimates the depth first,
+ * by preference).
  *
  * Coordinates: "full" pixels are those of the module input at full
  * resolution, W = buf_in.width * iscale. A buffer pixel (x, y) of a pipe
@@ -195,12 +196,13 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 // geometry of the module input: the enabled distortion modules before this
 // one (also hashed by the object mask, src/develop/masks/object.c).
 // Exposure or color changes do not invalidate the depth.
-static dt_hash_t _geometry_hash(const dt_develop_t *dev, const double order, const dt_imgid_t imgid)
+static dt_hash_t _geometry_hash(const dt_develop_t *dev, const double order)
 {
   // from the history, not the modules: an export dev applies the history
   // to the pipe only, its modules keep their defaults (no
-  // dt_dev_pop_history_items on that path)
-  dt_hash_t h = dt_hash(DT_INITHASH, &imgid, sizeof(imgid));
+  // dt_dev_pop_history_items on that path). No image id: the depth file
+  // next to the image stays valid after a re-import or in another library
+  dt_hash_t h = DT_INITHASH;
   for(const GList *l = dev->iop; l; l = g_list_next(l))
   {
     const dt_iop_module_t *m = l->data;
@@ -264,7 +266,7 @@ static void _entry_free(_depth_entry_t *e)
   g_free(e);
 }
 
-// the depth of an image, from the memory or disk cache; NULL if none.
+// the depth of an image, from memory or disk; NULL if none.
 // Release with _depth_release().
 static _depth_entry_t *_depth_acquire(dt_iop_depthfocus_global_data_t *gd, const dt_imgid_t imgid)
 {
@@ -582,7 +584,7 @@ static _depth_entry_t *_depth_for_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_i
     // an export renders with the depth the darkroom shows, out of date or
     // not, so that it never differs from what the user saw; only a missing
     // depth is estimated (with the preference) or skips the module
-    const dt_hash_t hash = _geometry_hash(self->dev, self->iop_order, imgid);
+    const dt_hash_t hash = _geometry_hash(self->dev, self->iop_order);
     dt_print(DT_DEBUG_AI, "[depthfocus] image %d: geometry hash %" PRIx64 ", depth %" PRIx64, imgid,
              (uint64_t)hash, e && e->map ? (uint64_t)e->map->hash : (uint64_t)0);
     if(!e && dt_conf_get_bool(CONF_ESTIMATE_ON_EXPORT))
@@ -1168,7 +1170,7 @@ static void _start_estimation(dt_iop_module_t *self)
   j->imgid = imgid;
   j->history_end = self->dev->history_end;
   j->iop_order = self->iop_order;
-  j->hash = _geometry_hash(self->dev, self->iop_order, imgid);
+  j->hash = _geometry_hash(self->dev, self->iop_order);
   dt_job_t *job = dt_control_job_create(_estimate_job_run, "depth focus: estimate depth");
   dt_control_job_set_params(job, j, g_free);
   dt_control_job_add_progress(job, _("estimating depth"), TRUE);
@@ -1494,7 +1496,7 @@ static void _update_info(dt_iop_module_t *self)
     status = g_strdup(_("depth from DT_DEPTHFOCUS_DEPTH"));
   else
   {
-    const gboolean stale = e->map->hash != _geometry_hash(self->dev, self->iop_order, imgid);
+    const gboolean stale = e->map->hash != _geometry_hash(self->dev, self->iop_order);
     status = g_strdup_printf(_("%s, %.1f s%s"), e->map->model_id, e->map->seconds,
                              stale ? _("\ndepth out of date (geometry changed): recompute") : "");
   }

@@ -12,7 +12,7 @@ This directory holds the tools, tests and notes; the module itself is
 | `src/iop/depthfocus_core.h` | optics and renderer, plain C99, shared with the tools |
 | `src/iop/depthfocus_cl.h` | host side of the OpenCL renderer, shared with `test_cl.c` |
 | `data/kernels/depthfocus.cl` | OpenCL kernels |
-| `src/common/ai/depth.{c,h}` | the AI task `depth`: inference, pre/post-processing, disk cache |
+| `src/common/ai/depth.{c,h}` | the AI task `depth`: inference, pre/post-processing, depth files |
 
 Paths in this file are relative to the top of the source tree unless they
 start with `tools/depthfocus`.
@@ -65,10 +65,10 @@ modules (lens correction, rotation, perspective) and before crop.
 
 1. **estimate depth.** Runs the model on the module input of the whole
    image in a background job (Depth Pro: about 1.7 s on an RTX 3090 with
-   CUDA, about 50 s on a 16-thread CPU). The result is cached on disk per
-   image with a hash of the geometry modules before it. If those change,
-   the status says "depth out of date" and the old depth is still used
-   until you press "recompute depth".
+   CUDA, about 50 s on a 16-thread CPU). The result is saved with a hash
+   of the geometry modules before the module, see "Where the depth is
+   stored" below. If those change, the status says "depth out of date" and
+   the old depth is still used until you press "recompute depth".
 2. **focus.** Set the focus distance, or use "click to focus" and click the
    subject. "focus plane" takes three clicks and solves tilt, swing and
    focus for the plane through those points, for example the ground.
@@ -105,6 +105,23 @@ darkroom`. With no depth at all the module leaves the image unchanged and
 logs `[depthfocus] image N: no depth, module skipped`, unless the
 preference `plugins/darkroom/depthfocus/estimate_on_export` (darkroom >
 modules, default off) is set; then the export estimates it first.
+
+### Where the depth is stored
+
+Next to the image, named like its XMP sidecar with `.depth` instead of
+`.xmp`: `DSCF5299.RAF.depth`, and `DSCF5299_01.RAF.depth` for a duplicate,
+which has its own depth. About 12.6 MB for a 1536x1024 grid (depth and
+confidence, float32). The file does not depend on the library: another
+library, or a re-import of the image, finds it.
+
+Where the image's folder is not writable, the depth goes to
+`<cache dir>/depthfocus-<SHA1 of the library path>.d/<image id>.depth`
+instead (the cache dir is `~/.cache/darktable` unless `--cachedir` says
+otherwise). Loading looks next to the image first, then in the cache.
+
+darktable does not know about these files: moving, copying or deleting
+images in darktable leaves the `.depth` file where it is, and removing
+an image from the library does not delete it.
 
 ## Tests
 
@@ -149,9 +166,9 @@ outside darktable; its header documents the pre- and post-processing.
   NVIDIA OpenCL crashed in `libnvidia-ptxjitcompiler` and darktable's CUDA
   check saw the compat driver's version.
 - GUI tests run on a private Xvfb display, not on the user's `$DISPLAY`.
-- `-d ai` logs model loading, inference time, the depth cache and the
-  geometry hash; `-d perf` the module time; `-d opencl` the kernel times
-  and OpenCL fallbacks.
+- `-d ai` logs model loading, inference time, depth files read and
+  written and the geometry hash; `-d perf` the module time; `-d opencl`
+  the kernel times and OpenCL fallbacks.
 
 ### Debug and test switches of the module
 

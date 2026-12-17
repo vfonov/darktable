@@ -38,6 +38,7 @@
 #include "common/darktable.h"
 #include "common/file_location.h"
 #include "common/grealpath.h"
+#include "common/image.h"
 #include <glib/gstdio.h>
 #include <math.h>
 #include <stdlib.h>
@@ -563,12 +564,25 @@ dt_depth_map_t *dt_depth_estimate(dt_depth_context_t *ctx,
   return map;
 }
 
-// disk cache, as the object mask's (segmentation.c): one directory per
-// library, one file per image
+/* on disk: next to the image, named like its XMP sidecar with .depth for
+   .xmp (DSCF5299.RAF.depth, a duplicate DSCF5299_01.RAF.depth), so the
+   depth stays with the photo. Where that folder is not writable it goes
+   to the cache directory as the object mask's (segmentation.c): one
+   directory per library, one file per image */
 
 #define DEPTH_CACHE_MAGIC 0x50444644  // "DFDP"
 #define DEPTH_CACHE_VERSION 1
 #define DEPTH_CACHE_SUBDIR "depthfocus"
+
+static gboolean _sidecar_path(const dt_imgid_t imgid, char *out, const size_t size)
+{
+  gboolean from_cache = FALSE;
+  char path[PATH_MAX] = { 0 };
+  dt_image_full_path(imgid, path, sizeof(path), &from_cache);
+  if(!path[0]) return FALSE;
+  dt_image_path_append_version(imgid, path, sizeof(path));
+  return snprintf(out, size, "%s.depth", path) < (int)size;
+}
 
 static gboolean _cache_path(const dt_imgid_t imgid, char *out, const size_t size)
 {
@@ -586,14 +600,14 @@ static gboolean _cache_path(const dt_imgid_t imgid, char *out, const size_t size
   return TRUE;
 }
 
-gboolean dt_depth_cache_save(const dt_depth_map_t *map,
-                             const dt_imgid_t imgid)
+static gboolean _save(const dt_depth_map_t *map, const char *path, const gboolean mkdir)
 {
-  char path[PATH_MAX] = { 0 };
-  if(!map || !_cache_path(imgid, path, sizeof(path))) return FALSE;
-  gchar *dir = g_path_get_dirname(path);
-  g_mkdir_with_parents(dir, 0755);
-  g_free(dir);
+  if(mkdir)
+  {
+    gchar *dir = g_path_get_dirname(path);
+    g_mkdir_with_parents(dir, 0755);
+    g_free(dir);
+  }
 
   // write to a temporary file and rename, so a reader never sees half a file
   gchar *tmp = g_strdup_printf("%s.tmp", path);
@@ -620,14 +634,27 @@ gboolean dt_depth_cache_save(const dt_depth_map_t *map,
   if(ok) ok = g_rename(tmp, path) == 0;
   if(!ok) g_unlink(tmp);
   g_free(tmp);
-  dt_print(DT_DEBUG_AI, "[depth] cache %s %s", ok ? "saved" : "write failed", path);
+  dt_print(DT_DEBUG_AI, "[depth] %s %s", ok ? "saved" : "write failed", path);
   return ok;
 }
 
-dt_depth_map_t *dt_depth_cache_load(const dt_imgid_t imgid)
+gboolean dt_depth_cache_save(const dt_depth_map_t *map,
+                             const dt_imgid_t imgid)
 {
-  char path[PATH_MAX] = { 0 };
-  if(!_cache_path(imgid, path, sizeof(path))) return NULL;
+  if(!map) return FALSE;
+  char side[PATH_MAX] = { 0 }, cache[PATH_MAX] = { 0 };
+  const gboolean have_cache = _cache_path(imgid, cache, sizeof(cache));
+  if(_sidecar_path(imgid, side, sizeof(side)) && _save(map, side, FALSE))
+  {
+    // an older copy in the cache would only be found if the sidecar went
+    if(have_cache) g_unlink(cache);
+    return TRUE;
+  }
+  return have_cache && _save(map, cache, TRUE);
+}
+
+static dt_depth_map_t *_load(const char *path)
+{
   FILE *f = g_fopen(path, "rb");
   if(!f) return NULL;
 
@@ -667,13 +694,23 @@ dt_depth_map_t *dt_depth_cache_load(const dt_imgid_t imgid)
     }
   }
   fclose(f);
-  dt_print(DT_DEBUG_AI, "[depth] cache %s %s", map ? "loaded" : "unreadable", path);
+  dt_print(DT_DEBUG_AI, "[depth] %s %s", map ? "loaded" : "unreadable", path);
+  return map;
+}
+
+dt_depth_map_t *dt_depth_cache_load(const dt_imgid_t imgid)
+{
+  char path[PATH_MAX] = { 0 };
+  dt_depth_map_t *map = NULL;
+  if(_sidecar_path(imgid, path, sizeof(path))) map = _load(path);
+  if(!map && _cache_path(imgid, path, sizeof(path))) map = _load(path);
   return map;
 }
 
 void dt_depth_cache_remove(const dt_imgid_t imgid)
 {
   char path[PATH_MAX] = { 0 };
+  if(_sidecar_path(imgid, path, sizeof(path))) g_unlink(path);
   if(_cache_path(imgid, path, sizeof(path))) g_unlink(path);
 }
 

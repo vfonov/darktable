@@ -94,9 +94,11 @@ dt_depth_map_t *dt_depth_estimate(dt_depth_context_t *ctx,
 
 void dt_depth_map_free(dt_depth_map_t *map);
 
-/* disk cache, one file per image and library, holding the last depth
-   estimated for it together with its hash: a stale depth is still
-   returned, and the caller compares map->hash to decide */
+/* on disk: next to the image as <image file>.depth (named like its XMP
+   sidecar, so duplicates get their own), or in the cache directory where
+   the image's folder is not writable. Holds the last depth estimated for
+   the image together with its hash: a stale depth is still returned, and
+   the caller compares map->hash to decide */
 gboolean dt_depth_cache_save(const dt_depth_map_t *map,
                              const dt_imgid_t imgid);
 dt_depth_map_t *dt_depth_cache_load(const dt_imgid_t imgid);

@@ -1,0 +1,152 @@
+#!/bin/bash
+# install depth models for darktable's AI task "depth" into a darktable
+# configdir (local use only; these models are not in any public model list)
+#
+#   install_model.sh [--configdir DIR] [--copy] MODEL [MODEL...]
+#
+# MODEL is one of
+#   depthpro[-fp16]               Depth Pro, onnx-community/DepthPro-ONNX
+#                                 (Apple ASCL), downloaded if missing
+#   unidepth-{s,b,l}[-fp16|-int8] UniDepth V2 ViT-S/B/L dynamic-shape exports
+#                                 (CC BY-NC 4.0), from the local export
+#
+# models go to DIR/models/<model id>/ (config.json + ONNX files, symlinked
+# unless --copy) and DIR/darktablerc gets plugins/ai/models_path=DIR/models
+# and plugins/ai/enabled=TRUE; the first model installed becomes the active
+# "depth" model unless one is set. run it while darktable is not running on
+# that configdir: darktable rewrites darktablerc on exit.
+#
+# environment:
+#   DEPTHPRO_SRC   Depth Pro download directory (default /app/models/depthpro-onnx)
+#   UNIDEPTH_SRC   UniDepth exports (default /app/UniDepth/models/unidepth-v2)
+
+set -euo pipefail
+
+CONFIGDIR=/tmp/dt-depth-test
+COPY=0
+DEPTHPRO_SRC=${DEPTHPRO_SRC:-/app/models/depthpro-onnx}
+UNIDEPTH_SRC=${UNIDEPTH_SRC:-/app/UniDepth/models/unidepth-v2}
+DEPTHPRO_REPO=https://huggingface.co/onnx-community/DepthPro-ONNX
+DEPTHPRO_COMMIT=feefb662b967b477367485dc4f133aeecd638ba4
+
+die() { echo "install_model.sh: $*" >&2; exit 1; }
+
+models=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --configdir) CONFIGDIR=$2; shift 2 ;;
+    --copy) COPY=1; shift ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -*) die "unknown option $1" ;;
+    *) models+=("$1"); shift ;;
+  esac
+done
+[ ${#models[@]} -gt 0 ] || die "no model given (see --help)"
+
+case "$(realpath -m "$CONFIGDIR")" in
+  "$HOME/.config/darktable"|"$HOME/.config/darktable/"*) die "refusing to touch the real darktable configdir" ;;
+esac
+MODELS_DIR=$(realpath -m "$CONFIGDIR/models")
+mkdir -p "$MODELS_DIR"
+
+place() {  # place SRC DEST: symlink or copy one file
+  [ -f "$1" ] || die "missing $1"
+  rm -f "$2"
+  if [ $COPY = 1 ]; then cp "$1" "$2"; else ln -s "$(realpath "$1")" "$2"; fi
+}
+
+fetch_depthpro() {  # fetch_depthpro FILE...: download missing files, pinned commit
+  mkdir -p "$DEPTHPRO_SRC/onnx"
+  for f in "$@"; do
+    [ -s "$DEPTHPRO_SRC/$f" ] && continue
+    echo "downloading $f"
+    curl -fL --retry 3 -o "$DEPTHPRO_SRC/$f.part" "$DEPTHPRO_REPO/resolve/$DEPTHPRO_COMMIT/$f"
+    mv "$DEPTHPRO_SRC/$f.part" "$DEPTHPRO_SRC/$f"
+  done
+}
+
+write_config() {  # write_config DIR ID NAME DESCRIPTION ARCH LICENSE SOURCE ATTRIBUTES_JSON
+  cat > "$1/config.json" <<EOF
+{
+  "id": "$2",
+  "name": "$3",
+  "description": "$4",
+  "task": "depth",
+  "arch": "$5",
+  "backend": "onnx",
+  "version": "1.0",
+  "license": "$6",
+  "source": "$7",
+  "attributes": $8
+}
+EOF
+}
+
+installed=()
+for m in "${models[@]}"; do
+  case "$m" in
+    depthpro|depthpro-fp16)
+      if [ "$m" = depthpro ]; then
+        id=depth-depthpro; files=(onnx/model.onnx onnx/model.onnx_data); prec=fp32
+      else
+        id=depth-depthpro-fp16; files=(onnx/model_fp16.onnx); prec=fp16
+      fi
+      fetch_depthpro config.json preprocessor_config.json "${files[@]}"
+      d="$MODELS_DIR/$id"; mkdir -p "$d"
+      if [ $prec = fp32 ]; then
+        # the graph names its external data file, keep that name
+        place "$DEPTHPRO_SRC/onnx/model.onnx" "$d/model.onnx"
+        place "$DEPTHPRO_SRC/onnx/model.onnx_data" "$d/model.onnx_data"
+      else
+        place "$DEPTHPRO_SRC/onnx/model_fp16.onnx" "$d/model.onnx"
+      fi
+      write_config "$d" "$id" "depth pro $prec" \
+        "Apple Depth Pro metric depth, $prec, ONNX from onnx-community/DepthPro-ONNX" \
+        depthpro "Apple ASCL" "$DEPTHPRO_REPO (commit $DEPTHPRO_COMMIT)" "{}"
+      ;;
+    unidepth-[sbl]|unidepth-[sbl]-fp16|unidepth-[sbl]-int8)
+      size=${m#unidepth-}; size=${size%%-*}
+      prec=fp32; [[ "$m" == *-fp16 ]] && prec=fp16; [[ "$m" == *-int8 ]] && prec=int8
+      case $size in s) vit=vits; label=small ;; b) vit=vitb; label=base ;; l) vit=vitl; label=large ;; esac
+      id=depth-unidepth-v2-$label; [ $prec != fp32 ] && id=$id-$prec
+      src="$UNIDEPTH_SRC/$vit"
+      [ -d "$src/image_dyn_$prec" ] || die "no UniDepth export in $src/image_dyn_$prec"
+      d="$MODELS_DIR/$id"; mkdir -p "$d"
+      img_file=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['file'])" "$src/image_dyn_$prec/model_meta.json")
+      cam_file=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['file'])" "$src/cam_dyn_$prec/model_meta.json")
+      place "$src/image_dyn_$prec/$img_file" "$d/model.onnx"
+      place "$src/cam_dyn_$prec/$cam_file" "$d/model_cam.onnx"
+      # external data, if an export has it, keeps its own name
+      for x in "$src/image_dyn_$prec"/*.onnx_data "$src/image_dyn_$prec"/*.data; do
+        [ -f "$x" ] && place "$x" "$d/$(basename "$x")"
+      done
+      cp "$src/image_dyn_$prec/model_meta.json" "$d/model_meta.json"
+      read -r rlo rhi plo phi mult < <(python3 -c "
+import json,sys;p=json.load(open(sys.argv[1]))['preprocessing']
+print(*p['ratio_bounds'],*p['pixels_bounds'],p['shape_multiple'])" "$d/model_meta.json")
+      write_config "$d" "$id" "unidepth v2 $label $prec" \
+        "UniDepth V2 ViT-${size^^} metric depth with confidence, $prec" \
+        unidepth-v2 "CC BY-NC 4.0" "https://github.com/lpiccinelli-eth/UniDepth" \
+        "{ \"camera_model\": \"model_cam.onnx\", \"ratio_min\": $rlo, \"ratio_max\": $rhi, \"pixels_min\": $plo, \"pixels_max\": $phi, \"shape_multiple\": $mult }"
+      ;;
+    *) die "unknown model $m" ;;
+  esac
+  echo "installed $id in $d"
+  installed+=("$id")
+done
+
+# darktablerc: models path, AI enabled, active depth model if none
+rc="$CONFIGDIR/darktablerc"
+touch "$rc"
+setkey() {  # setkey KEY VALUE [only-if-unset]
+  if grep -q "^$1=" "$rc"; then
+    if [ "${3:-}" = only-if-unset ] && [ -n "$(grep "^$1=" "$rc" | cut -d= -f2-)" ]; then return; fi
+    sed -i "s|^$1=.*|$1=$2|" "$rc"
+  else
+    echo "$1=$2" >> "$rc"
+  fi
+}
+setkey plugins/ai/models_path "$MODELS_DIR"
+setkey plugins/ai/enabled true
+setkey plugins/ai/models/active/depth "${installed[0]}" only-if-unset
+echo "active depth model: $(grep '^plugins/ai/models/active/depth=' "$rc" | cut -d= -f2-)"

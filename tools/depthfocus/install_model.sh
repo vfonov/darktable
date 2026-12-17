@@ -37,7 +37,7 @@
 #
 # environment:
 #   DEPTHPRO_SRC   Depth Pro download directory (default models/depthpro-onnx)
-#   UNIDEPTH_SRC   UniDepth exports (default UniDepth/models/unidepth-v2)
+#   UNIDEPTH_SRC   UniDepth exports (default models/unidepth-v2)
 #   both relative to the top of the darktable source tree, two levels above
 #   this script
 
@@ -49,7 +49,7 @@ CONFIGDIR=$HERE/work/dt-config
 COPY=0
 MODELS_ONLY=
 DEPTHPRO_SRC=${DEPTHPRO_SRC:-$ROOT/models/depthpro-onnx}
-UNIDEPTH_SRC=${UNIDEPTH_SRC:-$ROOT/UniDepth/models/unidepth-v2}
+UNIDEPTH_SRC=${UNIDEPTH_SRC:-$ROOT/models/unidepth-v2}
 DEPTHPRO_REPO=https://huggingface.co/onnx-community/DepthPro-ONNX
 DEPTHPRO_COMMIT=feefb662b967b477367485dc4f133aeecd638ba4
 

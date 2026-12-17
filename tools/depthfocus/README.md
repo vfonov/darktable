@@ -48,7 +48,7 @@ than by copying files.
 |---|---|---|
 | `depthpro` | `depth-depthpro` | onnx-community/DepthPro-ONNX (Apple ASCL), downloaded to `models/depthpro-onnx` if missing |
 | `depthpro-fp16` | `depth-depthpro-fp16` | same, fp16 graph |
-| `unidepth-s`, `-b`, `-l` | `depth-unidepth-v2-small`, `-base`, `-large` | UniDepth V2 ViT-S/B/L exports (CC BY-NC 4.0) in `UniDepth/models/unidepth-v2/vit{s,b,l}/` |
+| `unidepth-s`, `-b`, `-l` | `depth-unidepth-v2-small`, `-base`, `-large` | UniDepth V2 ViT-S/B/L exports (CC BY-NC 4.0) in `models/unidepth-v2/vit{s,b,l}/` |
 
 The script header lists which export file becomes which model file.
 `DEPTHPRO_SRC` and `UNIDEPTH_SRC` override the source directories.

@@ -156,7 +156,21 @@ static gboolean _check_cuda_driver_compat(void)
                "[darktable_ai] CUDA driver %d.%d, runtime %d.%d",
                drv / 1000, (drv % 1000) / 10,
                rt / 1000, (rt % 1000) / 10);
-      if(drv < rt)
+      // local opt-in (depthfocus dev container): CUDA minor version
+      // compatibility runs a 13.x runtime on any 13.x driver, so with
+      // DT_AI_CUDA_ALLOW_MINOR_MISMATCH=1 only a major mismatch disables
+      // CUDA. unset, the check is unchanged
+      const char *allow_minor = g_getenv("DT_AI_CUDA_ALLOW_MINOR_MISMATCH");
+      if(drv < rt && drv / 1000 == rt / 1000
+         && allow_minor && !strcmp(allow_minor, "1"))
+      {
+        dt_print(DT_DEBUG_AI,
+                 "[darktable_ai] CUDA driver %d.%d is older than runtime %d.%d, "
+                 "allowed by DT_AI_CUDA_ALLOW_MINOR_MISMATCH=1",
+                 drv / 1000, (drv % 1000) / 10,
+                 rt / 1000, (rt % 1000) / 10);
+      }
+      else if(drv < rt)
       {
         dt_print(DT_DEBUG_AI,
                  "[darktable_ai] CUDA driver %d.%d is too old for runtime %d.%d — "

@@ -3,6 +3,8 @@
 
     test_render.py [--cli PATH]      writes report/render/index.html
 
+  the CLI defaults to work/bin/depthfocus_cli (build line in depthfocus_cli.c)
+
 Scenes are generated with known depth (bypassing the depth model), rendered
 with depthfocus_cli and measured:
 
@@ -164,7 +166,7 @@ def second_moment_diameter(p):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cli", default="/tmp/depthfocus_cli")
+    ap.add_argument("--cli", default=os.path.join(HERE, "work", "bin", "depthfocus_cli"))
     a = ap.parse_args()
     os.makedirs(WORK, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)

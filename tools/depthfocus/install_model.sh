@@ -4,6 +4,8 @@
 #
 #   install_model.sh [--configdir DIR] [--copy] MODEL [MODEL...]
 #
+# DIR defaults to tools/depthfocus/work/dt-config, a throwaway configdir
+#
 # MODEL is one of
 #   depthpro[-fp16]               Depth Pro, onnx-community/DepthPro-ONNX
 #                                 (Apple ASCL), downloaded if missing
@@ -22,7 +24,7 @@
 
 set -euo pipefail
 
-CONFIGDIR=/tmp/dt-depth-test
+CONFIGDIR=$(cd "$(dirname "$0")" && pwd)/work/dt-config
 COPY=0
 DEPTHPRO_SRC=${DEPTHPRO_SRC:-/app/models/depthpro-onnx}
 UNIDEPTH_SRC=${UNIDEPTH_SRC:-/app/UniDepth/models/unidepth-v2}
@@ -36,7 +38,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --configdir) CONFIGDIR=$2; shift 2 ;;
     --copy) COPY=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     -*) die "unknown option $1" ;;
     *) models+=("$1"); shift ;;
   esac

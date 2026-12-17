@@ -28,7 +28,8 @@
     --out-depth R.pfm (refined depth at render size)  --out-blur B.pfm (signed diameter)
     --ellipses 1 (0: circles of the same area, the v1 renderer)
 
-  build:  cc -O2 -std=c99 -fopenmp -I src/iop tools/depthfocus/depthfocus_cli.c -ltiff -lm -o depthfocus_cli
+  build:  cc -O2 -std=c99 -fopenmp -I src/iop tools/depthfocus/depthfocus_cli.c -ltiff -lm \
+            -o tools/depthfocus/work/bin/depthfocus_cli
 */
 
 #include <errno.h>

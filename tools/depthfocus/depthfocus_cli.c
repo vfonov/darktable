@@ -4,6 +4,7 @@
 
     depthfocus_cli blurmap --depth D.pfm --size W H --fpx F [lens] --out B.pfm [--ellipse E.pfm]
     depthfocus_cli solve3  --depth D.pfm --size W H --fpx F [lens] --points u1 v1 u2 v2 u3 v3
+    depthfocus_cli focus   --depth D.pfm --size W H --fpx F [lens] --point u v
     depthfocus_cli render  --image IN.tif --depth D.pfm [--conf C.pfm] --fpx F [lens] [render] --out OUT.tif
 
   lens options:
@@ -13,7 +14,10 @@
 
   D.pfm is z-depth in metres on the depth grid (depth_infer.py). W H is the
   full image size and F its pinhole focal length in pixels. Points for
-  solve3 are full-image pixel coordinates.
+  solve3 and focus are full-image pixel coordinates.
+
+  focus keeps tilt and swing and moves the focus plane through the point
+  (the module's click-to-focus).
 
   blurmap writes the signed area-equivalent blur diameter in full-image
   pixels on the depth grid (negative in front of the focus plane) and,
@@ -226,6 +230,11 @@ static options_t parse(int argc, char **argv)
     else if(!strcmp(a, "--highlight-threshold")) o.highlight_threshold = num(NEXT);
     else if(!strcmp(a, "--max-blur")) o.max_blur = num(NEXT);
     else if(!strcmp(a, "--ellipses")) o.ellipses = (int)num(NEXT);
+    else if(!strcmp(a, "--point"))
+    {
+      for(int k = 0; k < 2; k++) o.pts[k] = num(NEXT);
+      o.have_pts = 1;
+    }
     else if(!strcmp(a, "--points"))
     {
       for(int k = 0; k < 6; k++) o.pts[k] = num(NEXT);
@@ -334,6 +343,20 @@ static int cmd_solve3(const options_t *o)
   return 0;
 }
 
+static int cmd_focus(const options_t *o)
+{
+  if(!o->have_pts) die("--point is required", NULL);
+  image_t d = read_pfm(o->depth);
+  dt_depthfocus_lens_t L = make_lens(o);
+  double P[3], focus_inv;
+  dt_depthfocus_backproject(&L, o->pts[0], o->pts[1], sample_depth(&d, o, o->pts[0], o->pts[1]), P);
+  if(dt_depthfocus_focus_through(&L, P, &focus_inv)) die("the point cannot be focused", NULL);
+  L.focus_inv = focus_inv;
+  if(dt_depthfocus_lens_setup(&L) != DT_DEPTHFOCUS_OK) die("focus out of range", NULL);
+  print_lens(&L);
+  return 0;
+}
+
 static int cmd_render(options_t *o)
 {
   if(!o->image || !o->out) die("--image and --out are required", NULL);
@@ -411,11 +434,12 @@ static int cmd_render(options_t *o)
 
 int main(int argc, char **argv)
 {
-  if(argc < 2) die("usage: depthfocus_cli blurmap|solve3|render [options] (see the source header)", NULL);
+  if(argc < 2) die("usage: depthfocus_cli blurmap|solve3|focus|render [options] (see the source header)", NULL);
   options_t o = parse(argc, argv);
   if(!strcmp(argv[1], "render")) return cmd_render(&o);
   if(!strcmp(argv[1], "blurmap")) return cmd_blurmap(&o);
   if(!strcmp(argv[1], "solve3")) return cmd_solve3(&o);
+  if(!strcmp(argv[1], "focus")) return cmd_focus(&o);
   die("unknown command", argv[1]);
   return 2;
 }

@@ -142,7 +142,7 @@ typedef struct dt_iop_depthfocus_gui_data_t
   GtkWidget *estimate, *status;
   GtkWidget *focus, *f_number, *tilt, *swing, *depth_scale;
   GtkWidget *pick_focus, *pick_plane;
-  GtkWidget *view, *info;
+  GtkWidget *view[3], *info;   // view: one toggle button per _view_t
   GtkWidget *mask_near, *mask_far, *mask_feather;
   _view_t view_mode;        // read by process() of the full pipe
   _pick_t pick;
@@ -1023,11 +1023,21 @@ static void _pick_toggled(GtkToggleButton *button, dt_iop_module_t *self)
   _set_pick(self, gtk_toggle_button_get_active(button) ? which : _PICK_NONE);
 }
 
-static void _view_changed(GtkWidget *widget, dt_iop_module_t *self)
+// the view buttons act as radio buttons: exactly one stays pressed
+static void _view_toggled(GtkToggleButton *button, dt_iop_module_t *self)
 {
+  if(darktable.gui->reset) return;
   dt_iop_depthfocus_gui_data_t *g = self->gui_data;
+  _view_t view = _VIEW_IMAGE;
+  for(int k = 0; k < 3; k++)
+    if(GTK_WIDGET(button) == g->view[k]) view = (_view_t)k;
+  ++darktable.gui->reset;
+  for(int k = 0; k < 3; k++)
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->view[k]), k == view);
+  --darktable.gui->reset;
+  if(view == g->view_mode) return;
   dt_iop_gui_enter_critical_section(self);
-  g->view_mode = dt_bauhaus_combobox_get(widget);
+  g->view_mode = view;
   dt_iop_gui_leave_critical_section(self);
   dt_iop_refresh_center(self);
 }
@@ -1368,6 +1378,24 @@ void gui_init(dt_iop_module_t *self)
   g->status = _wrapping_label();
   dt_gui_box_add(self->widget, g->status);
 
+  // view
+  static const char *view_labels[3] = { N_("image"), N_("depth map"), N_("in focus") };
+  static const char *view_tooltips[3]
+      = { N_("the refocused image"),
+          N_("the depth as false colors, with a distance legend on the image"),
+          N_("tint what is within the depth of field given in the information at the bottom") };
+  GtkWidget *views = dt_gui_hbox();
+  for(int k = 0; k < 3; k++)
+  {
+    g->view[k] = gtk_toggle_button_new_with_label(_(view_labels[k]));
+    gtk_widget_set_tooltip_text(g->view[k], _(view_tooltips[k]));
+    gtk_widget_set_hexpand(g->view[k], TRUE);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->view[k]), k == _VIEW_IMAGE);
+    g_signal_connect(G_OBJECT(g->view[k]), "toggled", G_CALLBACK(_view_toggled), self);
+    dt_gui_box_add(views, g->view[k]);
+  }
+  dt_gui_box_add(self->widget, views);
+
   // focus
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "focus")));
   g->focus = dt_bauhaus_slider_new_with_range(self, FOCUS_MIN_M, FOCUS_MAX_M, 0, 3.0f, 2);
@@ -1483,13 +1511,8 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_soft_range(g->mask_feather, 0.0f, 10.0f);
   dt_bauhaus_slider_set_format(g->mask_feather, " m");
 
-  // view and information
-  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "view")));
-  DT_BAUHAUS_COMBOBOX_NEW_FULL(g->view, self, NULL, N_("view"),
-                               _("show the depth map (false colors, legend on the image)\n"
-                                 "or tint what is within the depth of field given below"),
-                               0, _view_changed, self, N_("image"), N_("depth map"), N_("in focus"));
-  dt_gui_box_add(self->widget, g->view);
+  // information
+  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "information")));
   g->info = _wrapping_label();
   dt_gui_box_add(self->widget, g->info);
 

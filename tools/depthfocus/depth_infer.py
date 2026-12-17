@@ -33,9 +33,10 @@ Model-specific processing:
   with f_u / f_m (depth is proportional to f_px in that formula; the clip only
   matters outside 1e-4 .. 1e4 m).
 
-  UniDepth V2 (ONNX exports in /app/UniDepth/models/unidepth-v2). Pre- and
-  post-processing follow model_meta.json and the reference consumer
-  /app/UniDepth/unidepth-export/scripts/infer_onnx.py; the functions below
+  UniDepth V2 (ONNX exports in UniDepth/models/unidepth-v2 at the top of
+  the source tree). Pre- and post-processing follow model_meta.json and
+  the reference consumer
+  UniDepth/unidepth-export/scripts/infer_onnx.py; the functions below
   marked "from infer_onnx.py" are copied unchanged. With --fpx the
   image+camera export is used, so the focal length conditions the network
   instead of rescaling its output. The model's "confidence" is
@@ -59,8 +60,10 @@ import numpy as np
 import onnxruntime as ort
 import tifffile
 
-DEPTHPRO_DIR = os.environ.get("DEPTHPRO_DIR", "/app/models/depthpro-onnx/onnx")
-UNIDEPTH_DIR = os.environ.get("UNIDEPTH_DIR", "/app/UniDepth/models/unidepth-v2")
+# defaults relative to the top of the source tree, two levels above this file
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEPTHPRO_DIR = os.environ.get("DEPTHPRO_DIR", os.path.join(ROOT, "models", "depthpro-onnx", "onnx"))
+UNIDEPTH_DIR = os.environ.get("UNIDEPTH_DIR", os.path.join(ROOT, "UniDepth", "models", "unidepth-v2"))
 
 DEPTHPRO_FILES = {"fp32": "model.onnx", "fp16": "model_fp16.onnx",
                   "int8": "model_int8.onnx", "q4": "model_q4.onnx"}

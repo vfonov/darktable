@@ -40,9 +40,11 @@
 #include "common/grealpath.h"
 #include "common/image.h"
 #include <glib/gstdio.h>
+#include <inttypes.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <tiffio.h>
 
 #define TASK_KEY "depth"
 
@@ -494,6 +496,7 @@ static dt_depth_map_t *_run_unidepth(dt_depth_context_t *ctx,
   if(!err && _unidepth_restore(o_depth, &fit, W, H, map->depth)
      && _unidepth_restore(o_conf, &fit, W, H, map->confidence))
   {
+    map->has_confidence = TRUE;
     // confidence: exp(-max(0, log c - median(log c))), 1 where the error
     // is at most the median
     const size_t n = (size_t)W * H;
@@ -564,27 +567,39 @@ dt_depth_map_t *dt_depth_estimate(dt_depth_context_t *ctx,
   return map;
 }
 
-/* on disk: next to the image, named like its XMP sidecar with .depth for
-   .xmp (DSCF5299.RAF.depth, a duplicate DSCF5299_01.RAF.depth), so the
-   depth stays with the photo. Where that folder is not writable it goes
-   to the cache directory as the object mask's (segmentation.c): one
-   directory per library, one file per image */
+/* on disk: two TIFFs next to the image, named like its XMP sidecar
+   (DSCF5299.RAF.depth.tif, a duplicate DSCF5299_01.RAF.depth.tif), so the
+   depth stays with the photo:
+     <name>.depth.tif             z-depth in metres, 32-bit float
+     <name>.depth-confidence.tif  confidence, 0..1 as 0..65535, written
+                                  only for models that give one
+   the ImageDescription tag holds the metadata: a first line naming the
+   format, then key=value lines. Where the image's folder is not writable
+   both go to the cache directory as the object mask's (segmentation.c):
+   one directory per library, files named by image id.
+   FIXME: 16-bit floats would make the depth file about 9 times smaller
+   (0.5 MB instead of 4.6 MB for a 1536x1024 grid): float32 does not
+   compress, its low bits are noise. They round the depth by up to 0.05 %,
+   which moved about 80 pixels of 2 million by more than 1/255 on object
+   edges in a test render */
 
-#define DEPTH_CACHE_MAGIC 0x50444644  // "DFDP"
-#define DEPTH_CACHE_VERSION 1
+#define DEPTH_FILE_FORMAT "darktable depth map 1"
+#define DEPTH_FILE_DEPTH ".depth.tif"
+#define DEPTH_FILE_CONFIDENCE ".depth-confidence.tif"
 #define DEPTH_CACHE_SUBDIR "depthfocus"
 
-static gboolean _sidecar_path(const dt_imgid_t imgid, char *out, const size_t size)
+// the image path without extension for the depth files, or FALSE
+static gboolean _sidecar_base(const dt_imgid_t imgid, char *out, const size_t size)
 {
   gboolean from_cache = FALSE;
   char path[PATH_MAX] = { 0 };
   dt_image_full_path(imgid, path, sizeof(path), &from_cache);
   if(!path[0]) return FALSE;
   dt_image_path_append_version(imgid, path, sizeof(path));
-  return snprintf(out, size, "%s.depth", path) < (int)size;
+  return g_strlcpy(out, path, size) < size;
 }
 
-static gboolean _cache_path(const dt_imgid_t imgid, char *out, const size_t size)
+static gboolean _cache_base(const dt_imgid_t imgid, char *out, const size_t size)
 {
   const gchar *dbpath = darktable.db ? dt_database_get_path(darktable.db) : NULL;
   if(!dbpath || !strcmp(dbpath, ":memory:")) return FALSE;
@@ -594,47 +609,215 @@ static gboolean _cache_path(const dt_imgid_t imgid, char *out, const size_t size
   gchar *abspath = g_realpath(dbpath);
   if(!abspath) abspath = g_strdup(dbpath);
   gchar *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, abspath, -1);
-  snprintf(out, size, "%s/%s-%s.d/%d.depth", cachedir, DEPTH_CACHE_SUBDIR, hash, imgid);
+  const int n = snprintf(out, size, "%s/%s-%s.d/%d", cachedir, DEPTH_CACHE_SUBDIR, hash, imgid);
   g_free(hash);
   g_free(abspath);
-  return TRUE;
+  return n < (int)size;
 }
 
-static gboolean _save(const dt_depth_map_t *map, const char *path, const gboolean mkdir)
+static TIFF *_tiff_open(const char *path, const char *mode)
 {
-  if(mkdir)
-  {
-    gchar *dir = g_path_get_dirname(path);
-    g_mkdir_with_parents(dir, 0755);
-    g_free(dir);
-  }
+#ifdef _WIN32
+  wchar_t *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+  TIFF *tif = TIFFOpenW(wpath, mode);
+  g_free(wpath);
+#else
+  TIFF *tif = TIFFOpen(path, mode);
+#endif
+  return tif;
+}
 
+typedef struct _depth_meta_t
+{
+  gboolean confidence;
+  char model_id[128];
+  dt_hash_t hash;
+  int full_width, full_height;
+  float f_px, f_px_model;
+  double seconds;
+} _depth_meta_t;
+
+static gchar *_meta_print(const dt_depth_map_t *map, const gboolean confidence)
+{
+  char f_px[G_ASCII_DTOSTR_BUF_SIZE], f_model[G_ASCII_DTOSTR_BUF_SIZE], sec[G_ASCII_DTOSTR_BUF_SIZE];
+  g_ascii_formatd(f_px, sizeof(f_px), "%.9g", map->f_px);
+  g_ascii_formatd(f_model, sizeof(f_model), "%.9g", map->f_px_model);
+  g_ascii_formatd(sec, sizeof(sec), "%.3f", map->seconds);
+  return g_strdup_printf(DEPTH_FILE_FORMAT "\n"
+                         "content=%s\n"
+                         "%s\n"
+                         "model=%s\n"
+                         "hash=%016" PRIx64 "\n"
+                         "image_width=%d\n"
+                         "image_height=%d\n"
+                         "f_px=%s\n"
+                         "f_px_model=%s\n"
+                         "seconds=%s\n",
+                         confidence ? "confidence" : "depth",
+                         confidence ? "scale=65535" : "unit=m",
+                         map->model_id, (uint64_t)map->hash,
+                         map->full_width, map->full_height, f_px, f_model, sec);
+}
+
+static gboolean _meta_parse(const char *text, _depth_meta_t *m)
+{
+  memset(m, 0, sizeof(*m));
+  gchar **lines = g_strsplit(text, "\n", -1);
+  gboolean ok = lines[0] && !strcmp(lines[0], DEPTH_FILE_FORMAT);
+  int content = -1;
+  for(int i = 1; ok && lines[i]; i++)
+  {
+    const char *eq = strchr(lines[i], '=');
+    if(!eq) continue;
+    const char *v = eq + 1;
+    const size_t k = eq - lines[i];
+#define KEY(name) (k == strlen(name) && !strncmp(lines[i], name, k))
+    if(KEY("content"))
+      content = !strcmp(v, "confidence") ? 1 : !strcmp(v, "depth") ? 0 : -1;
+    else if(KEY("model"))
+      g_strlcpy(m->model_id, v, sizeof(m->model_id));
+    else if(KEY("hash"))
+      m->hash = g_ascii_strtoull(v, NULL, 16);
+    else if(KEY("image_width"))
+      m->full_width = atoi(v);
+    else if(KEY("image_height"))
+      m->full_height = atoi(v);
+    else if(KEY("f_px"))
+      m->f_px = g_ascii_strtod(v, NULL);
+    else if(KEY("f_px_model"))
+      m->f_px_model = g_ascii_strtod(v, NULL);
+    else if(KEY("seconds"))
+      m->seconds = g_ascii_strtod(v, NULL);
+#undef KEY
+  }
+  g_strfreev(lines);
+  m->confidence = content == 1;
+  return ok && content >= 0 && m->full_width > 0 && m->full_height > 0;
+}
+
+static gboolean _write_tiff(const dt_depth_map_t *map, const char *path, const gboolean confidence)
+{
   // write to a temporary file and rename, so a reader never sees half a file
   gchar *tmp = g_strdup_printf("%s.tmp", path);
-  FILE *f = g_fopen(tmp, "wb");
-  if(!f)
+  TIFF *tif = _tiff_open(tmp, "w");
+  const int w = map->width, h = map->height;
+  uint16_t *row = tif && confidence ? g_try_new(uint16_t, w) : NULL;
+  gboolean ok = tif && (row || !confidence);
+  if(ok)
   {
-    g_free(tmp);
-    return FALSE;
+    gchar *desc = _meta_print(map, confidence);
+    TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, w);
+    TIFFSetField(tif, TIFFTAG_IMAGELENGTH, h);
+    TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1);
+    TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, confidence ? 16 : 32);
+    TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, confidence ? SAMPLEFORMAT_UINT : SAMPLEFORMAT_IEEEFP);
+    TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+    TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+    // no predictor: common readers decode deflate without one
+    TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_NONE);
+    TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, 0));
+    TIFFSetField(tif, TIFFTAG_IMAGEDESCRIPTION, desc);
+    TIFFSetField(tif, TIFFTAG_SOFTWARE, darktable_package_string);
+    g_free(desc);
+    for(int y = 0; ok && y < h; y++)
+    {
+      const float *in = (confidence ? map->confidence : map->depth) + (size_t)y * w;
+      if(confidence)
+      {
+        for(int x = 0; x < w; x++) row[x] = (uint16_t)lrintf(65535.0f * CLAMP(in[x], 0.0f, 1.0f));
+        ok = TIFFWriteScanline(tif, row, y, 0) == 1;
+      }
+      else // libtiff changes the row only for a predictor or a foreign byte order
+        ok = TIFFWriteScanline(tif, (void *)in, y, 0) == 1;
+    }
+    ok = ok && TIFFFlush(tif) == 1;
   }
-  const uint32_t magic = DEPTH_CACHE_MAGIC, version = DEPTH_CACHE_VERSION;
-  const int32_t dims[4] = { map->width, map->height, map->full_width, map->full_height };
-  const float focal[2] = { map->f_px, map->f_px_model };
-  const size_t n = (size_t)map->width * map->height;
-  gboolean ok = fwrite(&magic, 4, 1, f) == 1
-    && fwrite(&version, 4, 1, f) == 1
-    && fwrite(&map->hash, sizeof(dt_hash_t), 1, f) == 1
-    && fwrite(map->model_id, sizeof(map->model_id), 1, f) == 1
-    && fwrite(dims, sizeof(dims), 1, f) == 1
-    && fwrite(focal, sizeof(focal), 1, f) == 1
-    && fwrite(&map->seconds, sizeof(double), 1, f) == 1
-    && fwrite(map->depth, sizeof(float), n, f) == n
-    && fwrite(map->confidence, sizeof(float), n, f) == n;
-  ok = (fclose(f) == 0) && ok;
+  g_free(row);
+  if(tif) TIFFClose(tif);
   if(ok) ok = g_rename(tmp, path) == 0;
   if(!ok) g_unlink(tmp);
   g_free(tmp);
   dt_print(DT_DEBUG_AI, "[depth] %s %s", ok ? "saved" : "write failed", path);
+  return ok;
+}
+
+// open a depth file for reading and check its layout and metadata
+static TIFF *_read_open(const char *path, const gboolean confidence, _depth_meta_t *m, int *w, int *h)
+{
+  if(!g_file_test(path, G_FILE_TEST_IS_REGULAR)) return NULL;
+  TIFF *tif = _tiff_open(path, "r");
+  if(!tif) return NULL;
+  uint32_t width = 0, height = 0;
+  uint16_t spp = 0, bps = 0, format = 0, planar = 0;
+  const char *desc = NULL;
+  const gboolean ok = TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &width)
+    && TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &height)
+    && TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp) && spp == 1
+    && TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps) && bps == (confidence ? 16 : 32)
+    && TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLEFORMAT, &format)
+    && format == (confidence ? SAMPLEFORMAT_UINT : SAMPLEFORMAT_IEEEFP)
+    && TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar) && planar == PLANARCONFIG_CONTIG
+    && TIFFGetField(tif, TIFFTAG_IMAGEDESCRIPTION, &desc) && desc
+    && _meta_parse(desc, m) && m->confidence == confidence
+    && width > 0 && height > 0 && width <= 4 * DT_DEPTH_GRID_MAX && height <= 4 * DT_DEPTH_GRID_MAX;
+  if(!ok)
+  {
+    dt_print(DT_DEBUG_AI, "[depth] unreadable %s", path);
+    TIFFClose(tif);
+    return NULL;
+  }
+  *w = width;
+  *h = height;
+  return tif;
+}
+
+static gboolean _read_rows(TIFF *tif, const gboolean confidence, float *out, const int w, const int h)
+{
+  uint16_t *row = confidence ? g_try_new(uint16_t, w) : NULL;
+  gboolean ok = row || !confidence;
+  for(int y = 0; ok && y < h; y++)
+  {
+    float *o = out + (size_t)y * w;
+    if(confidence)
+    {
+      ok = TIFFReadScanline(tif, row, y, 0) == 1;
+      for(int x = 0; ok && x < w; x++) o[x] = row[x] / 65535.0f;
+    }
+    else
+      ok = TIFFReadScanline(tif, o, y, 0) == 1;
+  }
+  g_free(row);
+  return ok;
+}
+
+static void _unlink(const char *base)
+{
+  gchar *depth = g_strconcat(base, DEPTH_FILE_DEPTH, NULL);
+  gchar *conf = g_strconcat(base, DEPTH_FILE_CONFIDENCE, NULL);
+  g_unlink(depth);
+  g_unlink(conf);
+  g_free(depth);
+  g_free(conf);
+}
+
+static gboolean _save(const dt_depth_map_t *map, const char *base, const gboolean mkdir)
+{
+  if(mkdir)
+  {
+    gchar *dir = g_path_get_dirname(base);
+    g_mkdir_with_parents(dir, 0755);
+    g_free(dir);
+  }
+  gchar *depth = g_strconcat(base, DEPTH_FILE_DEPTH, NULL);
+  gchar *conf = g_strconcat(base, DEPTH_FILE_CONFIDENCE, NULL);
+  // the confidence first: a reader that finds the new depth with an older
+  // confidence drops the confidence, its metadata does not match
+  gboolean ok = map->has_confidence ? _write_tiff(map, conf, TRUE) : TRUE;
+  if(ok) ok = _write_tiff(map, depth, FALSE);
+  if(!ok || !map->has_confidence) g_unlink(conf);
+  g_free(depth);
+  g_free(conf);
   return ok;
 }
 
@@ -643,75 +826,77 @@ gboolean dt_depth_cache_save(const dt_depth_map_t *map,
 {
   if(!map) return FALSE;
   char side[PATH_MAX] = { 0 }, cache[PATH_MAX] = { 0 };
-  const gboolean have_cache = _cache_path(imgid, cache, sizeof(cache));
-  if(_sidecar_path(imgid, side, sizeof(side)) && _save(map, side, FALSE))
+  const gboolean have_cache = _cache_base(imgid, cache, sizeof(cache));
+  if(_sidecar_base(imgid, side, sizeof(side)) && _save(map, side, FALSE))
   {
     // an older copy in the cache would only be found if the sidecar went
-    if(have_cache) g_unlink(cache);
+    if(have_cache) _unlink(cache);
     return TRUE;
   }
   return have_cache && _save(map, cache, TRUE);
 }
 
-static dt_depth_map_t *_load(const char *path)
+static dt_depth_map_t *_load(const char *base)
 {
-  FILE *f = g_fopen(path, "rb");
-  if(!f) return NULL;
-
-  uint32_t magic = 0, version = 0;
-  dt_hash_t hash = 0;
-  char model_id[128] = { 0 };
-  int32_t dims[4] = { 0 };
-  float focal[2] = { 0 };
-  double seconds = 0.0;
-  gboolean ok = fread(&magic, 4, 1, f) == 1 && magic == DEPTH_CACHE_MAGIC
-    && fread(&version, 4, 1, f) == 1 && version == DEPTH_CACHE_VERSION
-    && fread(&hash, sizeof(dt_hash_t), 1, f) == 1
-    && fread(model_id, sizeof(model_id), 1, f) == 1
-    && fread(dims, sizeof(dims), 1, f) == 1
-    && fread(focal, sizeof(focal), 1, f) == 1
-    && fread(&seconds, sizeof(double), 1, f) == 1
-    && dims[0] > 0 && dims[1] > 0 && dims[0] <= 4 * DT_DEPTH_GRID_MAX
-    && dims[1] <= 4 * DT_DEPTH_GRID_MAX && dims[2] > 0 && dims[3] > 0;
-  dt_depth_map_t *map = ok ? _map_new(dims[0], dims[1]) : NULL;
-  if(map)
+  gchar *path = g_strconcat(base, DEPTH_FILE_DEPTH, NULL);
+  _depth_meta_t m;
+  int w = 0, h = 0;
+  TIFF *tif = _read_open(path, FALSE, &m, &w, &h);
+  dt_depth_map_t *map = tif ? _map_new(w, h) : NULL;
+  if(map && !_read_rows(tif, FALSE, map->depth, w, h))
   {
-    const size_t n = (size_t)dims[0] * dims[1];
-    ok = fread(map->depth, sizeof(float), n, f) == n
-      && fread(map->confidence, sizeof(float), n, f) == n;
-    map->full_width = dims[2];
-    map->full_height = dims[3];
-    map->f_px = focal[0];
-    map->f_px_model = focal[1];
-    map->hash = hash;
-    map->seconds = seconds;
-    model_id[sizeof(model_id) - 1] = '\0';
-    g_strlcpy(map->model_id, model_id, sizeof(map->model_id));
-    if(!ok)
-    {
-      dt_depth_map_free(map);
-      map = NULL;
-    }
+    dt_print(DT_DEBUG_AI, "[depth] unreadable %s", path);
+    dt_depth_map_free(map);
+    map = NULL;
   }
-  fclose(f);
-  dt_print(DT_DEBUG_AI, "[depth] %s %s", map ? "loaded" : "unreadable", path);
+  if(tif) TIFFClose(tif);
+  if(!map)
+  {
+    g_free(path);
+    return NULL;
+  }
+  map->full_width = m.full_width;
+  map->full_height = m.full_height;
+  map->f_px = m.f_px;
+  map->f_px_model = m.f_px_model;
+  map->hash = m.hash;
+  map->seconds = m.seconds;
+  g_strlcpy(map->model_id, m.model_id, sizeof(map->model_id));
+  dt_print(DT_DEBUG_AI, "[depth] loaded %s", path);
+  g_free(path);
+
+  // the confidence only if it belongs to this depth; 1 everywhere otherwise
+  path = g_strconcat(base, DEPTH_FILE_CONFIDENCE, NULL);
+  _depth_meta_t mc;
+  int cw = 0, ch = 0;
+  tif = _read_open(path, TRUE, &mc, &cw, &ch);
+  if(tif && cw == w && ch == h && mc.hash == m.hash && !strcmp(mc.model_id, m.model_id))
+    map->has_confidence = _read_rows(tif, TRUE, map->confidence, w, h);
+  else if(tif)
+    dt_print(DT_DEBUG_AI, "[depth] %s belongs to another depth, ignored", path);
+  if(tif) TIFFClose(tif);
+  if(!map->has_confidence)
+    for(size_t i = 0; i < (size_t)w * h; i++) map->confidence[i] = 1.0f;
+  else
+    dt_print(DT_DEBUG_AI, "[depth] loaded %s", path);
+  g_free(path);
   return map;
 }
 
 dt_depth_map_t *dt_depth_cache_load(const dt_imgid_t imgid)
 {
-  char path[PATH_MAX] = { 0 };
+  char base[PATH_MAX] = { 0 };
   dt_depth_map_t *map = NULL;
-  if(_sidecar_path(imgid, path, sizeof(path))) map = _load(path);
-  if(!map && _cache_path(imgid, path, sizeof(path))) map = _load(path);
+  if(_sidecar_base(imgid, base, sizeof(base))) map = _load(base);
+  if(!map && _cache_base(imgid, base, sizeof(base))) map = _load(base);
   return map;
 }
 
 void dt_depth_cache_remove(const dt_imgid_t imgid)
 {
-  char path[PATH_MAX] = { 0 };
-  if(_sidecar_path(imgid, path, sizeof(path))) g_unlink(path);
-  if(_cache_path(imgid, path, sizeof(path))) g_unlink(path);
+  char base[PATH_MAX] = { 0 };
+  if(_sidecar_base(imgid, base, sizeof(base))) _unlink(base);
+  if(_cache_base(imgid, base, sizeof(base))) _unlink(base);
 }
 
 // clang-format off

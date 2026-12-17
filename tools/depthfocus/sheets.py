@@ -47,6 +47,7 @@ import time
 
 import cv2
 import numpy as np
+import tifffile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -145,23 +146,30 @@ def image_info(name):
 
 
 def read_cache(imgid):
+    """darktable's saved depth: next to the image, or in the cache when that
+    folder is not writable (src/common/ai/depth.c)"""
     lib = os.path.realpath(os.path.join(WORK, "library.db"))
+    db = sqlite3.connect(lib)
+    folder, filename, version = db.execute(
+        "SELECT f.folder, i.filename, i.version FROM images AS i JOIN film_rolls AS f"
+        " ON f.id = i.film_id WHERE i.id = ?", (imgid,)).fetchone()
+    db.close()
+    if version > 0:
+        stem, ext = os.path.splitext(filename)
+        filename = f"{stem}_{version:02d}{ext}"
     d = os.path.join(CFG, "cache", "depthfocus-" + hashlib.sha1(lib.encode()).hexdigest() + ".d")
-    with open(os.path.join(d, f"{imgid}.depth"), "rb") as f:
-        b = f.read()
-    magic, version = struct.unpack_from("<II", b, 0)
-    assert magic == 0x50444644 and version == 1, "unknown depth cache format"
-    off = 16
-    model = b[off:off + 128].split(b"\0")[0].decode()
-    off += 128
-    w, h, fw, fh = struct.unpack_from("<4i", b, off)
-    f_px, f_model = struct.unpack_from("<2f", b, off + 16)
-    seconds, = struct.unpack_from("<d", b, off + 24)
-    off += 32
-    n = w * h
-    depth = np.frombuffer(b, np.float32, n, off).reshape(h, w)
-    return {"model": model, "w": w, "h": h, "W": fw, "H": fh, "fpx": f_px * fw / w,
-            "fpx_model": f_model * fw / w, "seconds": seconds, "depth": depth}
+    paths = [os.path.join(folder, filename + ".depth.tif"), os.path.join(d, f"{imgid}.depth.tif")]
+    path = next(p for p in paths if os.path.exists(p))
+    with tifffile.TiffFile(path) as t:
+        depth = t.asarray()
+        lines = t.pages[0].description.split("\n")
+    assert lines[0] == "darktable depth map 1", "unknown depth file format"
+    meta = dict(line.split("=", 1) for line in lines[1:] if "=" in line)
+    h, w = depth.shape
+    fw, fh = int(meta["image_width"]), int(meta["image_height"])
+    return {"model": meta["model"], "w": w, "h": h, "W": fw, "H": fh,
+            "fpx": float(meta["f_px"]) * fw / w, "fpx_model": float(meta["f_px_model"]) * fw / w,
+            "seconds": float(meta["seconds"]), "depth": depth, "path": path}
 
 
 def cli(cmd, cache, lens, extra):

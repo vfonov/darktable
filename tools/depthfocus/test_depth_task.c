@@ -18,6 +18,7 @@
 #include "control/conf.h"
 
 #include <glib/gstdio.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,12 +108,21 @@ int main(int argc, char **argv)
   const gboolean same = back && back->width == w && back->height == h && back->hash == map->hash
     && back->full_width == map->full_width && back->f_px == map->f_px
     && back->f_px_model == map->f_px_model && !strcmp(back->model_id, map->model_id)
-    && !memcmp(back->depth, map->depth, sizeof(float) * n)
-    && !memcmp(back->confidence, map->confidence, sizeof(float) * n);
+    && back->has_confidence == map->has_confidence;
+  // the depth file holds floats, the confidence 16-bit integers
+  double err_depth = 0.0, err_conf = 0.0;
+  for(size_t i = 0; back && i < n; i++)
+  {
+    err_depth = fmax(err_depth, fabs(back->depth[i] - map->depth[i]) / fmax(map->depth[i], 1e-6));
+    err_conf = fmax(err_conf, fabs(back->confidence[i] - map->confidence[i]));
+  }
+  const gboolean close = err_depth == 0.0 && err_conf <= 0.5 / 65535.0 + 1e-7;
+  printf("cache round trip: depth relative error %.3g, confidence error %.3g\n", err_depth, err_conf);
   dt_depth_cache_remove(imgid);
   dt_depth_map_t *gone = dt_depth_cache_load(imgid);
-  printf("cache save %d, load identical %d, removed %d\n", saved, same, gone == NULL);
-  ret = !(saved && same && !gone && !none);
+  printf("cache save %d, load same metadata %d, within rounding %d, removed %d\n", saved, same, close,
+         gone == NULL);
+  ret = !(saved && same && close && !gone && !none);
   dt_depth_map_free(back);
   dt_depth_map_free(gone);
   dt_depth_map_free(map);

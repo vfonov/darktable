@@ -53,7 +53,8 @@ typedef struct dt_depth_map_t
   int width, height;          // depth grid size
   int full_width, full_height; // size of the image the grid covers
   float *depth;               // z-depth in metres, width x height
-  float *confidence;          // (0, 1], width x height
+  float *confidence;          // (0, 1], width x height; 1 without has_confidence
+  gboolean has_confidence;    // the model gave a confidence
   float f_px;                 // focal length (grid px) the depth scale belongs to
   float f_px_model;           // the model's own focal length estimate (grid px)
   dt_hash_t hash;             // caller's hash of the input at estimation time
@@ -94,11 +95,13 @@ dt_depth_map_t *dt_depth_estimate(dt_depth_context_t *ctx,
 
 void dt_depth_map_free(dt_depth_map_t *map);
 
-/* on disk: next to the image as <image file>.depth (named like its XMP
-   sidecar, so duplicates get their own), or in the cache directory where
-   the image's folder is not writable. Holds the last depth estimated for
-   the image together with its hash: a stale depth is still returned, and
-   the caller compares map->hash to decide */
+/* on disk: next to the image as <image file>.depth.tif, a 32-bit float
+   TIFF in metres, and <image file>.depth-confidence.tif when the model
+   gave a confidence (named like the XMP sidecar, so duplicates get their
+   own), or in the cache directory where the image's folder is not
+   writable. Holds the last depth estimated for the image together with
+   its hash: a stale depth is still returned, and the caller compares
+   map->hash to decide */
 gboolean dt_depth_cache_save(const dt_depth_map_t *map,
                              const dt_imgid_t imgid);
 dt_depth_map_t *dt_depth_cache_load(const dt_imgid_t imgid);

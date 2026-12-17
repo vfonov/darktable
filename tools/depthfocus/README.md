@@ -108,20 +108,34 @@ modules, default off) is set; then the export estimates it first.
 
 ### Where the depth is stored
 
-Next to the image, named like its XMP sidecar with `.depth` instead of
-`.xmp`: `DSCF5299.RAF.depth`, and `DSCF5299_01.RAF.depth` for a duplicate,
-which has its own depth. About 12.6 MB for a 1536x1024 grid (depth and
-confidence, float32). The file does not depend on the library: another
-library, or a re-import of the image, finds it.
+Next to the image, as two TIFFs named like its XMP sidecar
+(`DSCF5299.RAF.depth.tif`; `DSCF5299_01.RAF.depth.tif` for a duplicate,
+which has its own depth):
 
-Where the image's folder is not writable, the depth goes to
-`<cache dir>/depthfocus-<SHA1 of the library path>.d/<image id>.depth`
-instead (the cache dir is `~/.cache/darktable` unless `--cachedir` says
-otherwise). Loading looks next to the image first, then in the cache.
+| file | content |
+|---|---|
+| `<image>.depth.tif` | z-depth in metres on the depth grid, 32-bit float, deflate; about 4.6 MB for 1536x1024 |
+| `<image>.depth-confidence.tif` | confidence 0..1 as 16-bit 0..65535, deflate; only for models that give one (UniDepth, not Depth Pro) |
+
+The `ImageDescription` tag holds the metadata: a first line
+`darktable depth map 1`, then `key=value` lines: `content` (`depth` or
+`confidence`), `unit=m` or `scale=65535`, `model`, `hash` (the geometry
+hash the depth was estimated for), `image_width` and `image_height` (the
+image the grid covers), `f_px` and `f_px_model` (the focal length of the
+depth scale and the model's own estimate, in grid pixels) and `seconds`
+(inference time). `Software` names the darktable version. A confidence
+file whose model or hash differs from the depth file's is ignored.
+
+The files do not depend on the library: another library, or a re-import
+of the image, finds them. Where the image's folder is not writable, they
+go to `<cache dir>/depthfocus-<SHA1 of the library path>.d/<image id>.depth.tif`
+(and `.depth-confidence.tif`) instead; the cache dir is
+`~/.cache/darktable` unless `--cachedir` says otherwise. Loading looks next
+to the image first, then in the cache.
 
 darktable does not know about these files: moving, copying or deleting
-images in darktable leaves the `.depth` file where it is, and removing
-an image from the library does not delete it.
+images in darktable leaves them where they are, and removing an image
+from the library does not delete them.
 
 ## Tests
 
@@ -245,6 +259,11 @@ outside darktable; its header documents the pre- and post-processing.
 - **Tiling.** When darktable tiles the module (little memory), the hole
   fill sees only the tile: up to 13/255 difference at a few edge pixels
   (0.05 % at 3000x2000) on CPU and GPU alike.
+- **Depth file size.** The depth is stored as 32-bit float, which barely
+  compresses (4.6 MB for a 1536x1024 grid). 16-bit floats would take
+  0.4-0.5 MB and round the depth by up to 0.05 %; on DSC00057 with
+  UniDepth that moved 80 of 2.16 million pixels by more than 1/255 (at
+  most 5/255, on object edges). Marked FIXME in `src/common/ai/depth.c`.
 - **Ground focus needs flat ground.** The 3-point solve is exact, but
   where the model's ground is not planar (DSCF5411) only part of it ends up
   sharp.

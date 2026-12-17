@@ -83,7 +83,7 @@ typedef struct dt_iop_depthfocus_params_t
   float focus_inv;          // $MIN: -1.0 $MAX: 10.0 $DEFAULT: 0.333333 $DESCRIPTION: "inverse focus distance"
   float tilt;               // $MIN: -15.0 $MAX: 15.0 $DEFAULT: 0.0 $DESCRIPTION: "tilt"
   float swing;              // $MIN: -15.0 $MAX: 15.0 $DEFAULT: 0.0 $DESCRIPTION: "swing"
-  float f_number;           // $MIN: 0.5 $MAX: 64.0 $DEFAULT: 2.8 $DESCRIPTION: "f-number"
+  float f_number;           // $MIN: 0.1 $MAX: 64.0 $DEFAULT: 2.8 $DESCRIPTION: "f-number"
   float focal_length_mm;    // $MIN: 0.0 $MAX: 2000.0 $DEFAULT: 0.0 $DESCRIPTION: "focal length"
   float sensor_width_mm;    // $MIN: 0.0 $MAX: 300.0 $DEFAULT: 0.0 $DESCRIPTION: "sensor width"
   float depth_scale;        // $MIN: 0.1 $MAX: 10.0 $DEFAULT: 1.0 $DESCRIPTION: "depth scale"
@@ -373,6 +373,14 @@ static double _f_px(const dt_depth_map_t *map, const dt_image_t *img, const doub
   return 1.2 * fmax(W, H);
 }
 
+/* sensor size (mm) along the long side of a W x H image from the EXIF
+   crop factor (full frame diagonal / crop); 0 without one */
+static double _exif_sensor_width(const dt_image_t *img, const double W, const double H)
+{
+  if(!(img->exif_crop > 0.0f) || W <= 0.0 || H <= 0.0) return 0.0;
+  return hypot(36.0, 24.0) / img->exif_crop * fmax(W, H) / hypot(W, H);
+}
+
 /* lens for the full image W x H. Focal length and sensor width (along the
    long side) from the parameters, else from EXIF; a missing one follows
    from the other and the field of view (pinhole focal length f_px) */
@@ -390,7 +398,7 @@ static gboolean _lens(const dt_iop_depthfocus_params_t *p,
   if(f_mm <= 0.0 && sensor_mm <= 0.0)
   {
     f_mm = img->exif_focal_length;
-    if(img->exif_crop > 0.0f) sensor_mm = hypot(36.0, 24.0) / img->exif_crop * longside / hypot(W, H);
+    sensor_mm = _exif_sensor_width(img, W, H);
   }
   if(sensor_mm <= 0.0) sensor_mm = f_mm > 0.0 ? f_mm * longside / f_px : 36.0;
   if(f_mm <= 0.0) f_mm = f_px * sensor_mm / longside;
@@ -670,10 +678,13 @@ void process(dt_iop_module_t *self,
   }
   else if(view == _VIEW_FOCUS)
   {
-    // in focus: blur below one pixel at the current zoom
+    // in focus: blur below the circle of confusion of the depth of field
+    // in the info line, or below one pixel at the current zoom if that is
+    // larger (sd is in buffer pixels)
+    const float coc = fmaxf((float)(hypot(W, H) / COC_DIAGONAL) / step, 1.0f);
     DT_OMP_FOR()
     for(size_t i = 0; i < n; i++)
-      if(fabsf(sd[i]) < 1.0f)
+      if(fabsf(sd[i]) < coc)
       {
         float *o = tmp + 4 * i;
         const float Y = fmaxf(0.2126f * o[0] + 0.7152f * o[1] + 0.0722f * o[2], 0.05f);
@@ -717,6 +728,18 @@ cleanup:
   dt_free_align(sd);
   dt_free_align(tmp);
   _depth_release(gd, e);
+}
+
+void reload_defaults(dt_iop_module_t *self)
+{
+  // the lens from EXIF as the visible default; 0 (no EXIF) still means
+  // "from EXIF or the depth model's field of view" in _lens()
+  dt_iop_depthfocus_params_t *d = self->default_params;
+  const dt_image_t *img = &self->dev->image_storage;
+  const double W = img->p_width > 0 ? img->p_width : img->width;
+  const double H = img->p_height > 0 ? img->p_height : img->height;
+  d->focal_length_mm = img->exif_focal_length > 0.0f ? img->exif_focal_length : 0.0f;
+  d->sensor_width_mm = (float)_exif_sensor_width(img, W, H);
 }
 
 void init_global(dt_iop_module_so_t *self)
@@ -1360,10 +1383,10 @@ void gui_init(dt_iop_module_t *self)
 
   g->f_number = dt_bauhaus_slider_from_params(self, "f_number");
   dt_bauhaus_slider_set_log_curve(g->f_number);
-  dt_bauhaus_slider_set_soft_range(g->f_number, 1.0f, 22.0f);
+  dt_bauhaus_slider_set_soft_range(g->f_number, 0.5f, 22.0f);
   dt_bauhaus_slider_set_digits(g->f_number, 1);
   dt_bauhaus_slider_set_format(g->f_number, "");
-  gtk_widget_set_tooltip_text(g->f_number, _("aperture: smaller numbers blur more"));
+  gtk_widget_set_tooltip_text(g->f_number, _("aperture: smaller numbers blur more.\nbelow f/1 the blur is stronger than any real lens;\nright-click to type values down to 0.1"));
 
   GtkWidget *picks = dt_gui_hbox();
   g->pick_focus = gtk_toggle_button_new_with_label(_("click to focus"));
@@ -1401,11 +1424,11 @@ void gui_init(dt_iop_module_t *self)
   GtkWidget *slider = dt_bauhaus_slider_from_params(self, "focal_length_mm");
   dt_bauhaus_slider_set_soft_range(slider, 0.0f, 300.0f);
   dt_bauhaus_slider_set_format(slider, " mm");
-  gtk_widget_set_tooltip_text(slider, _("lens focal length; 0: from the image's EXIF data"));
+  gtk_widget_set_tooltip_text(slider, _("lens focal length, by default from the image's EXIF data;\n0: from EXIF or the depth model's field of view"));
   slider = dt_bauhaus_slider_from_params(self, "sensor_width_mm");
   dt_bauhaus_slider_set_soft_range(slider, 0.0f, 60.0f);
   dt_bauhaus_slider_set_format(slider, " mm");
-  gtk_widget_set_tooltip_text(slider, _("sensor size along the image's long side; 0: from the EXIF crop factor"));
+  gtk_widget_set_tooltip_text(slider, _("sensor size along the image's long side, by default from the EXIF crop factor;\n0: from EXIF or the focal length and field of view"));
 
   // bokeh
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "bokeh")));
@@ -1464,7 +1487,7 @@ void gui_init(dt_iop_module_t *self)
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "view")));
   DT_BAUHAUS_COMBOBOX_NEW_FULL(g->view, self, NULL, N_("view"),
                                _("show the depth map (false colors, legend on the image)\n"
-                                 "or tint what is in focus at the current zoom"),
+                                 "or tint what is within the depth of field given below"),
                                0, _view_changed, self, N_("image"), N_("depth map"), N_("in focus"));
   dt_gui_box_add(self->widget, g->view);
   g->info = _wrapping_label();

@@ -3,8 +3,12 @@
 # configdir (local use only; these models are not in any public model list)
 #
 #   install_model.sh [--configdir DIR] [--copy] MODEL [MODEL...]
+#   install_model.sh --models-dir DIR [--copy] MODEL [MODEL...]
 #
-# DIR defaults to tools/depthfocus/work/dt-config, a throwaway configdir
+# DIR defaults to tools/depthfocus/work/dt-config, a throwaway configdir.
+# --models-dir writes the model folders straight into DIR (for example
+# ~/.local/share/darktable/models, the default when plugins/ai/models_path
+# is empty) and touches no darktablerc; select the model in preferences > AI
 #
 # MODEL is one of
 #   depthpro[-fp16]               Depth Pro, onnx-community/DepthPro-ONNX
@@ -18,6 +22,18 @@
 # "depth" model unless one is set. run it while darktable is not running on
 # that configdir: darktable rewrites darktablerc on exit.
 #
+# where the files come from (UNIDEPTH_SRC/<vit>/<graph>_<precision>/):
+#   depth-unidepth-v2-small  vits/   ViT-S
+#   depth-unidepth-v2-base   vitb/   ViT-B
+#   depth-unidepth-v2-large  vitl/   ViT-L
+#     model.onnx       image_dyn_fp32/model.onnx  image only, dynamic shape
+#     model_cam.onnx   cam_dyn_fp32/model.onnx    also takes the focal length
+#     model_meta.json  image_dyn_fp32/model_meta.json
+#   depth-depthpro       DEPTHPRO_SRC/onnx/model.onnx + model.onnx_data
+#   depth-depthpro-fp16  DEPTHPRO_SRC/onnx/model_fp16.onnx -> model.onnx
+#   config.json is written here (it carries the preprocessing bounds of
+#   model_meta.json), so install with this script rather than by hand
+#
 # environment:
 #   DEPTHPRO_SRC   Depth Pro download directory (default /app/models/depthpro-onnx)
 #   UNIDEPTH_SRC   UniDepth exports (default /app/UniDepth/models/unidepth-v2)
@@ -26,6 +42,7 @@ set -euo pipefail
 
 CONFIGDIR=$(cd "$(dirname "$0")" && pwd)/work/dt-config
 COPY=0
+MODELS_ONLY=
 DEPTHPRO_SRC=${DEPTHPRO_SRC:-/app/models/depthpro-onnx}
 UNIDEPTH_SRC=${UNIDEPTH_SRC:-/app/UniDepth/models/unidepth-v2}
 DEPTHPRO_REPO=https://huggingface.co/onnx-community/DepthPro-ONNX
@@ -37,8 +54,9 @@ models=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --configdir) CONFIGDIR=$2; shift 2 ;;
+    --models-dir) MODELS_ONLY=$2; shift 2 ;;
     --copy) COPY=1; shift ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
     -*) die "unknown option $1" ;;
     *) models+=("$1"); shift ;;
   esac
@@ -48,7 +66,11 @@ done
 case "$(realpath -m "$CONFIGDIR")" in
   "$HOME/.config/darktable"|"$HOME/.config/darktable/"*) die "refusing to touch the real darktable configdir" ;;
 esac
-MODELS_DIR=$(realpath -m "$CONFIGDIR/models")
+if [ -n "$MODELS_ONLY" ]; then
+  MODELS_DIR=$(realpath -m "$MODELS_ONLY")
+else
+  MODELS_DIR=$(realpath -m "$CONFIGDIR/models")
+fi
 mkdir -p "$MODELS_DIR"
 
 place() {  # place SRC DEST: symlink or copy one file
@@ -136,6 +158,11 @@ print(*p['ratio_bounds'],*p['pixels_bounds'],p['shape_multiple'])" "$d/model_met
   echo "installed $id in $d"
   installed+=("$id")
 done
+
+if [ -n "$MODELS_ONLY" ]; then
+  echo "select the depth model in preferences > AI"
+  exit 0
+fi
 
 # darktablerc: models path, AI enabled, active depth model if none
 rc="$CONFIGDIR/darktablerc"

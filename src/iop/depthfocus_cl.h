@@ -29,6 +29,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct dt_depthfocus_cl_arg_t
@@ -45,12 +46,24 @@ typedef enum dt_depthfocus_cl_kernel_t
   DT_DEPTHFOCUS_CL_WEIGHT,
   DT_DEPTHFOCUS_CL_SCATTER,
   DT_DEPTHFOCUS_CL_UPSAMPLE_ADD,
+  DT_DEPTHFOCUS_CL_PREPARE,
+  DT_DEPTHFOCUS_CL_FILL_SOURCES,
+  DT_DEPTHFOCUS_CL_PULL,
+  DT_DEPTHFOCUS_CL_PULL_TOP,
+  DT_DEPTHFOCUS_CL_PUSH,
+  DT_DEPTHFOCUS_CL_EDT_COLUMNS,
+  DT_DEPTHFOCUS_CL_EDT_ROWS,
+  DT_DEPTHFOCUS_CL_LAYER,
+  DT_DEPTHFOCUS_CL_OVER,
+  DT_DEPTHFOCUS_CL_FINISH,
   DT_DEPTHFOCUS_CL_COUNT
 } dt_depthfocus_cl_kernel_t;
 
 static const char *const dt_depthfocus_cl_kernel_names[DT_DEPTHFOCUS_CL_COUNT]
     = { "depthfocus_fill", "depthfocus_maxlevel", "depthfocus_downsample", "depthfocus_kernel_weight",
-        "depthfocus_scatter", "depthfocus_upsample_add" };
+        "depthfocus_scatter", "depthfocus_upsample_add", "depthfocus_prepare", "depthfocus_fill_sources",
+        "depthfocus_pull", "depthfocus_pull_top", "depthfocus_push", "depthfocus_edt_columns",
+        "depthfocus_edt_rows", "depthfocus_layer", "depthfocus_over", "depthfocus_finish" };
 
 typedef struct dt_depthfocus_cl_backend_t
 {
@@ -197,6 +210,137 @@ static inline int dt_depthfocus_cl_blur_layer(const dt_depthfocus_cl_backend_t *
                 DF_CL_ARG(step), DF_CL_ARG(out), DF_CL_ARG(w), DF_CL_ARG(h));
   }
 done:
+  return err;
+}
+
+#define DF_CL_MAX_PYRAMID 32
+
+/* dt_depthfocus_render() on the device. in: RGBA (float4), depth: z-depth
+   (float), ell: ellipses (float4, px^2; clamped in place), all R->width x
+   R->height. out receives ow x oh pixels of the result from (ox, oy).
+   Returns 0, the backend's error, or -1 if a buffer could not be
+   allocated. */
+static inline int dt_depthfocus_cl_render(const dt_depthfocus_cl_backend_t *B, void *in, void *depth, void *ell,
+                                          const dt_depthfocus_render_t *R, void *out, const int ow, const int oh,
+                                          const int ox, const int oy)
+{
+  const int w = R->width, h = R->height, n = w * h;
+  const int K = R->layers < 1 ? 1 : R->layers > 64 ? 64 : R->layers;
+  const size_t f4 = 4 * sizeof(float) * (size_t)n;
+  int err = -1;
+  int *counts = calloc(2 * K + 2, sizeof(int));
+  void *P = NULL, *tl = NULL, *col = NULL, *acc = NULL, *src = NULL, *sell = NULL, *blur = NULL, *dist = NULL;
+  void *g = NULL, *es = NULL, *et = NULL, *dcounts = NULL;
+  void *p0[DF_CL_MAX_PYRAMID] = { NULL }, *p1[DF_CL_MAX_PYRAMID] = { NULL };
+  int pw[DF_CL_MAX_PYRAMID], ph[DF_CL_MAX_PYRAMID], np = 0;
+  dt_depthfocus_cl_blur_t bs = { NULL };
+  if(!counts) return -1;
+
+  P = B->alloc(B->ctx, sizeof(float) * DF_CL_NPARAMS);
+  tl = B->alloc(B->ctx, sizeof(float) * (size_t)n);
+  col = B->alloc(B->ctx, f4);
+  acc = B->alloc(B->ctx, f4);
+  src = B->alloc(B->ctx, f4);
+  sell = B->alloc(B->ctx, f4);
+  blur = B->alloc(B->ctx, f4);
+  dist = B->alloc(B->ctx, sizeof(float) * (size_t)n);
+  g = B->alloc(B->ctx, sizeof(int) * (size_t)n);
+  es = B->alloc(B->ctx, sizeof(int) * (size_t)n);
+  et = B->alloc(B->ctx, sizeof(int) * (size_t)n);
+  dcounts = B->alloc(B->ctx, sizeof(int) * (2 * K + 2));
+  // pull-push pyramid: level 0 is the fill buffer itself
+  for(int lw = w, lh = h; np < DF_CL_MAX_PYRAMID; np++)
+  {
+    pw[np] = lw;
+    ph[np] = lh;
+    p0[np] = B->alloc(B->ctx, 4 * sizeof(float) * (size_t)lw * lh);
+    p1[np] = B->alloc(B->ctx, 4 * sizeof(float) * (size_t)lw * lh);
+    if(!p0[np] || !p1[np])
+    {
+      np++;
+      goto done;
+    }
+    if(lw <= 1 && lh <= 1)
+    {
+      np++;
+      break;
+    }
+    lw = (lw + 1) / 2;
+    lh = (lh + 1) / 2;
+  }
+  if(!P || !tl || !col || !acc || !src || !sell || !blur || !dist || !g || !es || !et || !dcounts
+     || dt_depthfocus_cl_blur_alloc(B, w, h, &bs))
+    goto done;
+
+  float params[DF_CL_NPARAMS];
+  dt_depthfocus_cl_params(R, params);
+  err = B->write(B->ctx, P, params, sizeof(params));
+  if(err) goto done;
+  err = B->write(B->ctx, dcounts, counts, sizeof(int) * (2 * K + 2));
+  if(err) goto done;
+
+  const float span = R->inv_near - R->inv_far;
+  const size_t group[2] = { DF_CL_GROUP, 1 };
+  const size_t gn = ((size_t)n + DF_CL_GROUP - 1) / DF_CL_GROUP * DF_CL_GROUP;
+  DF_CL_RUN(B, DT_DEPTHFOCUS_CL_PREPARE, gn, 1, group, DF_CL_ARG(in), DF_CL_ARG(depth), DF_CL_ARG(ell),
+            DF_CL_ARG(n), DF_CL_ARG(K), DF_CL_ARG(R->inv_far), DF_CL_ARG(span), DF_CL_ARG(R->max_diameter),
+            DF_CL_ARG(R->highlight_boost), DF_CL_ARG(R->highlight_threshold), DF_CL_ARG(tl), DF_CL_ARG(col),
+            DF_CL_ARG(dcounts), DF_CL_LOCAL(sizeof(int) * (2 * K + 2)));
+  err = B->read(B->ctx, dcounts, counts, sizeof(int) * (2 * K + 2));
+  if(err) goto done;
+  float rmax;
+  memcpy(&rmax, &counts[2 * K + 1], sizeof(rmax));
+
+  const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+  DF_CL_RUN(B, DT_DEPTHFOCUS_CL_FILL, n, 1, NULL, DF_CL_ARG(acc), DF_CL_ARG(n), DF_CL_ARG(zero4));
+  for(int k = 0; k < K; k++)
+  {
+    if(counts[k] == 0) continue;
+    int holes = 0;
+    for(int j = k + 1; j < K; j++) holes |= counts[K + 1 + j] > 0;
+    if(holes)
+    {
+      DF_CL_RUN(B, DT_DEPTHFOCUS_CL_FILL_SOURCES, n, 1, NULL, DF_CL_ARG(tl), DF_CL_ARG(col), DF_CL_ARG(ell),
+                DF_CL_ARG(n), DF_CL_ARG(k), DF_CL_ARG(p0[0]), DF_CL_ARG(p1[0]));
+      for(int l = 0; l + 1 < np; l++)
+        DF_CL_RUN(B, DT_DEPTHFOCUS_CL_PULL, pw[l + 1], ph[l + 1], NULL, DF_CL_ARG(p0[l]), DF_CL_ARG(p1[l]),
+                  DF_CL_ARG(pw[l]), DF_CL_ARG(ph[l]), DF_CL_ARG(p0[l + 1]), DF_CL_ARG(p1[l + 1]),
+                  DF_CL_ARG(pw[l + 1]), DF_CL_ARG(ph[l + 1]));
+      DF_CL_RUN(B, DT_DEPTHFOCUS_CL_PULL_TOP, 1, 1, NULL, DF_CL_ARG(p0[np - 1]), DF_CL_ARG(p1[np - 1]));
+      for(int l = np - 2; l >= 0; l--)
+        DF_CL_RUN(B, DT_DEPTHFOCUS_CL_PUSH, pw[l], ph[l], NULL, DF_CL_ARG(p0[l]), DF_CL_ARG(p1[l]),
+                  DF_CL_ARG(pw[l]), DF_CL_ARG(ph[l]), DF_CL_ARG(p0[l + 1]), DF_CL_ARG(p1[l + 1]),
+                  DF_CL_ARG(pw[l + 1]), DF_CL_ARG(ph[l + 1]));
+      DF_CL_RUN(B, DT_DEPTHFOCUS_CL_EDT_COLUMNS, w, 1, NULL, DF_CL_ARG(tl), DF_CL_ARG(w), DF_CL_ARG(h),
+                DF_CL_ARG(k), DF_CL_ARG(g));
+      DF_CL_RUN(B, DT_DEPTHFOCUS_CL_EDT_ROWS, h, 1, NULL, DF_CL_ARG(g), DF_CL_ARG(w), DF_CL_ARG(h),
+                DF_CL_ARG(es), DF_CL_ARG(et), DF_CL_ARG(dist));
+    }
+    DF_CL_RUN(B, DT_DEPTHFOCUS_CL_LAYER, n, 1, NULL, DF_CL_ARG(tl), DF_CL_ARG(col), DF_CL_ARG(ell),
+              DF_CL_ARG(p0[0]), DF_CL_ARG(p1[0]), DF_CL_ARG(dist), DF_CL_ARG(n), DF_CL_ARG(k), DF_CL_ARG(rmax),
+              DF_CL_ARG(src), DF_CL_ARG(sell));
+    DF_CL_RUN(B, DT_DEPTHFOCUS_CL_FILL, n, 1, NULL, DF_CL_ARG(blur), DF_CL_ARG(n), DF_CL_ARG(zero4));
+    err = dt_depthfocus_cl_blur_layer(B, &bs, src, sell, w, h, P, blur);
+    if(err) goto done;
+    DF_CL_RUN(B, DT_DEPTHFOCUS_CL_OVER, n, 1, NULL, DF_CL_ARG(blur), DF_CL_ARG(acc), DF_CL_ARG(n));
+  }
+  DF_CL_RUN(B, DT_DEPTHFOCUS_CL_FINISH, ow, oh, NULL, DF_CL_ARG(acc), DF_CL_ARG(in), DF_CL_ARG(w),
+            DF_CL_ARG(out), DF_CL_ARG(ow), DF_CL_ARG(oh), DF_CL_ARG(ox), DF_CL_ARG(oy));
+  err = 0;
+
+done:
+  {
+    void *bufs[] = { P, tl, col, acc, src, sell, blur, dist, g, es, et, dcounts };
+    for(size_t j = 0; j < sizeof(bufs) / sizeof(bufs[0]); j++)
+      if(bufs[j]) B->release(B->ctx, bufs[j]);
+    for(int l = 0; l < np; l++)
+    {
+      if(p0[l]) B->release(B->ctx, p0[l]);
+      if(p1[l]) B->release(B->ctx, p1[l]);
+    }
+    dt_depthfocus_cl_blur_free(B, &bs);
+    free(counts);
+  }
   return err;
 }
 

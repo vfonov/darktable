@@ -5,11 +5,14 @@
   compares the results.
 
     test_cl --image IN.tif --depth D.pfm [--scale 0.256] [--platform nvidia]
-            [--kernels data/kernels] [--alpha full|partial] [--repeat 3] [--out-diff D.pfm]
+            [--kernels data/kernels] [--mode blur|render] [--alpha full|partial] [--repeat 3]
+            [--out-diff D.pfm]
             [lens and render options of depthfocus_cli]
 
   IN.tif is linear RGB (any TIFF depthfocus_cli reads), D.pfm the z-depth
-  grid. The layer is the whole image (--alpha full) or a soft depth band
+  grid. --mode render compares the whole renderer (dt_depthfocus_render()
+  against dt_depthfocus_cl_render()); --mode blur, the default, one layer
+  blur. The layer is the whole image (--alpha full) or a soft depth band
   around the focus distance (partial), premultiplied; the ellipses are those
   of depthfocus_cli render, clamped as dt_depthfocus_render() clamps them.
   Prints the difference (max and mean, relative to the largest output
@@ -149,10 +152,44 @@ static void _cl_init(cl_env_t *e, const char *want, const char *kdir)
   free(src);
 }
 
+static void _report(const float *cpu, const float *gpu, const int w, const int h, const char *what,
+                    const dt_depthfocus_render_t *Rp, const char *out_diff)
+{
+  const size_t n = (size_t)w * h;
+  const dt_depthfocus_render_t R = *Rp;
+  const char *alpha = what;
+  double maxv = 0.0, maxd = 0.0, sumd = 0.0;
+  size_t imax = 0, over = 0;
+  for(size_t i = 0; i < 4 * n; i++) maxv = fmax(maxv, fabs(cpu[i]));
+  for(size_t i = 0; i < 4 * n; i++)
+  {
+    const double d = fabs((double)cpu[i] - gpu[i]);
+    sumd += d;
+    if(d > maxd) { maxd = d; imax = i; }
+    if(d > 1e-3 * maxv) over++;
+  }
+  printf("%dx%d, %s, blades %d, cat eye %.2f: max diff %.3g (%.3g of max %.3g) at (%zu, %zu) c%zu "
+         "cpu %.4g gpu %.4g; mean %.3g; values off by > 1e-3 of max: %zu of %zu\n",
+         w, h, alpha, R.blades, R.cat_eye, maxd, maxd / maxv, maxv, (imax / 4) % w, (imax / 4) / w, imax % 4,
+         cpu[imax], gpu[imax], sumd / (4.0 * n), over, 4 * n);
+  if(out_diff)
+  {
+    // largest channel difference per pixel
+    image_t d = { w, h, 1, malloc(sizeof(float) * n) };
+    for(size_t i = 0; i < n; i++)
+    {
+      float m = 0.0f;
+      for(int c = 0; c < 4; c++) m = fmaxf(m, fabsf(cpu[4 * i + c] - gpu[4 * i + c]));
+      d.data[i] = m;
+    }
+    write_pfm(out_diff, &d);
+  }
+}
+
 int main(int argc, char **argv)
 {
   // own options first, the rest go to the depthfocus_cli parser
-  const char *platform = NULL, *kdir = "data/kernels", *alpha = "full", *out_diff = NULL;
+  const char *platform = NULL, *kdir = "data/kernels", *alpha = "full", *out_diff = NULL, *mode = "blur";
   int repeat = 3;
   char **rest = malloc(sizeof(char *) * (argc + 2));
   int nrest = 0;
@@ -163,6 +200,7 @@ int main(int argc, char **argv)
     if(!strcmp(argv[i], "--platform") && i + 1 < argc) platform = argv[++i];
     else if(!strcmp(argv[i], "--kernels") && i + 1 < argc) kdir = argv[++i];
     else if(!strcmp(argv[i], "--alpha") && i + 1 < argc) alpha = argv[++i];
+    else if(!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
     else if(!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
     else if(!strcmp(argv[i], "--out-diff") && i + 1 < argc) out_diff = argv[++i];
     else rest[nrest++] = argv[i];
@@ -195,6 +233,53 @@ int main(int argc, char **argv)
   R.frame_cy = 0.5f * full.h;
   R.frame_half_diag = 0.5f * hypotf(full.w, full.h);
   R.max_diameter = (float)(o.max_blur * fmax(full.w, full.h) / step);
+
+  if(!strcmp(mode, "render"))
+  {
+    // the whole renderer: dt_depthfocus_render() against dt_depthfocus_cl_render()
+    R.layers = o.layers;
+    dt_depthfocus_layer_range(grid.data, (size_t)grid.w * grid.h, (float)o.depth_scale, &R.inv_near, &R.inv_far);
+    R.highlight_boost = (float)o.highlight_boost;
+    R.highlight_threshold = (float)o.highlight_threshold;
+    for(size_t i = 0; i < n; i++) depth[i] *= (float)o.depth_scale;
+    float *cpu = malloc(sizeof(float) * 4 * n), *gpu = malloc(sizeof(float) * 4 * n);
+    float *ell4 = malloc(sizeof(float) * 4 * n);
+    for(size_t i = 0; i < n; i++)
+    {
+      for(int c = 0; c < 3; c++) ell4[4 * i + c] = ell[3 * i + c];
+      ell4[4 * i + 3] = 0.0f;
+    }
+    double tcpu = 1e30, tgpu = 1e30;
+    for(int r = 0; r < repeat; r++)
+    {
+      const double t0 = omp_get_wtime();
+      dt_depthfocus_render(im.data, depth, ell, &R, cpu);
+      tcpu = fmin(tcpu, omp_get_wtime() - t0);
+    }
+    cl_env_t e;
+    _cl_init(&e, platform, kdir);
+    const dt_depthfocus_cl_backend_t B = { &e, _alloc, _release, _write, _read, _run };
+    void *din = _alloc(&e, sizeof(float) * 4 * n), *ddepth = _alloc(&e, sizeof(float) * n);
+    void *dell = _alloc(&e, sizeof(float) * 4 * n), *dout = _alloc(&e, sizeof(float) * 4 * n);
+    _write(&e, din, im.data, sizeof(float) * 4 * n);
+    _write(&e, ddepth, depth, sizeof(float) * n);
+    for(int r = 0; r < repeat; r++)
+    {
+      _write(&e, dell, ell4, sizeof(float) * 4 * n);
+      clFinish(e.q);
+      const double t0 = omp_get_wtime();
+      const int err = dt_depthfocus_cl_render(&B, din, ddepth, dell, &R, dout, w, h, 0, 0);
+      clFinish(e.q);
+      tgpu = fmin(tgpu, omp_get_wtime() - t0);
+      if(err) die("OpenCL render failed", NULL);
+    }
+    _read(&e, dout, gpu, sizeof(float) * 4 * n);
+    char what[64];
+    snprintf(what, sizeof(what), "render, %d layers", R.layers);
+    _report(cpu, gpu, w, h, what, &R, out_diff);
+    printf("time: cpu %.3f s, gpu %.3f s (best of %d)\n", tcpu, tgpu, repeat);
+    return 0;
+  }
 
   // clamp as dt_depthfocus_render(), layer alpha, premultiply
   const float maxd2 = 0.25f * R.max_diameter * R.max_diameter;
@@ -263,32 +348,7 @@ int main(int argc, char **argv)
   }
   _read(&e, dout, gpu, sizeof(float) * 4 * n);
 
-  double maxv = 0.0, maxd = 0.0, sumd = 0.0;
-  size_t imax = 0, over = 0;
-  for(size_t i = 0; i < 4 * n; i++) maxv = fmax(maxv, fabs(cpu[i]));
-  for(size_t i = 0; i < 4 * n; i++)
-  {
-    const double d = fabs((double)cpu[i] - gpu[i]);
-    sumd += d;
-    if(d > maxd) { maxd = d; imax = i; }
-    if(d > 1e-3 * maxv) over++;
-  }
-  printf("%dx%d, alpha %s, blades %d, cat eye %.2f: max diff %.3g (%.3g of max %.3g) at (%zu, %zu) c%zu "
-         "cpu %.4g gpu %.4g; mean %.3g; values off by > 1e-3 of max: %zu of %zu\n",
-         w, h, alpha, R.blades, R.cat_eye, maxd, maxd / maxv, maxv, (imax / 4) % w, (imax / 4) / w, imax % 4,
-         cpu[imax], gpu[imax], sumd / (4.0 * n), over, 4 * n);
-  if(out_diff)
-  {
-    // largest channel difference per pixel
-    image_t d = { w, h, 1, malloc(sizeof(float) * n) };
-    for(size_t i = 0; i < n; i++)
-    {
-      float m = 0.0f;
-      for(int c = 0; c < 4; c++) m = fmaxf(m, fabsf(cpu[4 * i + c] - gpu[4 * i + c]));
-      d.data[i] = m;
-    }
-    write_pfm(out_diff, &d);
-  }
+  _report(cpu, gpu, w, h, alpha, &R, out_diff);
   printf("time: cpu %.3f s, gpu %.3f s (best of %d)\n", tcpu, tgpu, repeat);
   return 0;
 }

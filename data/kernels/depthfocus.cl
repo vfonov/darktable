@@ -412,3 +412,260 @@ depthfocus_upsample_add(global const float4 *lout, const int lw, const int lh, c
   out[y * w + x] += (1.0f - wy) * ((1.0f - wx) * lout[ya * lw + xa] + wx * lout[ya * lw + xb])
                     + wy * ((1.0f - wx) * lout[yb * lw + xa] + wx * lout[yb * lw + xb]);
 }
+
+/* ---- layers, hidden-background fill, compositing (dt_depthfocus_render) */
+
+#define DF_MAX_LAYERS 64
+
+/* per pixel: layer coordinate t, highlight-boosted colour, ellipse clamped
+   to max_diameter (in place). counts[0..K] pixels per layer (as the CPU's
+   count[]), counts[K+1 .. 2K] pixels whose floor(t) is that layer (for the
+   holes test), counts[2K+1] the largest clamped major radius (float bits) */
+kernel void
+depthfocus_prepare(global const float4 *in, global const float *depth, global float4 *ell, const int n,
+                   const int K, const float inv_far, const float span, const float max_diameter,
+                   const float highlight_boost, const float highlight_threshold, global float *tl,
+                   global float4 *col, global int *counts, local int *hist)
+{
+  const int i = get_global_id(0), lid = get_local_id(0), nl = get_local_size(0);
+  for(int j = lid; j < 2 * K + 2; j += nl) hist[j] = 0;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float rmaj = -1.0f;
+  if(i < n)
+  {
+    const float inv = 1.0f / fmax(depth[i], 1e-6f);
+    const float u = K > 1 && span > 0.0f ? (inv - inv_far) / span * (K - 1) : 0.0f;
+    const float t = fmin(fmax(u, 0.0f), (float)(K - 1));
+    tl[i] = t;
+    const float maxd2 = 0.25f * max_diameter * max_diameter;
+    float4 E = ell[i];
+    if(!(E.x >= 0.0f) || !(E.z >= 0.0f) || !isfinite(E.x) || !isfinite(E.z)) E = (float4)(maxd2, 0.0f, maxd2, 0.0f);
+    const float dmaj = df_major_diameter(E);
+    if(dmaj > max_diameter)
+    {
+      const float s = (max_diameter * max_diameter) / (dmaj * dmaj);
+      E.xyz *= s;
+    }
+    E.w = 0.0f;
+    ell[i] = E;
+    const float4 p = in[i];
+    float boost = 1.0f;
+    if(highlight_boost > 0.0f)
+    {
+      const float m = fmax(p.x, fmax(p.y, p.z));
+      const float fade = fmin(fmax((fmin(dmaj, max_diameter) - 1.0f) / 3.0f, 0.0f), 1.0f);
+      if(m > highlight_threshold)
+        boost = 1.0f + fade * highlight_boost * (m - highlight_threshold) / fmax(highlight_threshold, 1e-6f);
+    }
+    col[i] = (float4)(p.x * boost, p.y * boost, p.z * boost, 1.0f);
+    const int lo = (int)t;
+    atomic_inc(hist + lo);
+    if(t > lo) atomic_inc(hist + lo + 1);
+    atomic_inc(hist + K + 1 + lo);
+    rmaj = 0.5f * df_major_diameter(E);
+  }
+  // largest radius of the work-group in hist[2K + 1] (non-negative float bits)
+  if(rmaj >= 0.0f) atomic_max(hist + 2 * K + 1, as_int(rmaj));
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for(int j = lid; j < 2 * K + 1; j += nl)
+    if(hist[j]) atomic_add(counts + j, hist[j]);
+  if(lid == 0 && hist[2 * K + 1] > counts[2 * K + 1]) atomic_max(counts + 2 * K + 1, hist[2 * K + 1]);
+}
+
+/* fill sources of layer k: everything at or beyond it, weight 1; the
+   nearer layers are holes (weight 0). f0 = (rgb, weight), f1 = ellipse */
+kernel void
+depthfocus_fill_sources(global const float *tl, global const float4 *col, global const float4 *ell, const int n,
+                        const int k, global float4 *f0, global float4 *f1)
+{
+  const int i = get_global_id(0);
+  if(i >= n) return;
+  if((int)tl[i] <= k)
+  {
+    f0[i] = (float4)(col[i].xyz, 1.0f);
+    f1[i] = ell[i];
+  }
+  else
+  {
+    f0[i] = (float4)0.0f;
+    f1[i] = (float4)0.0f;
+  }
+}
+
+// pull-push (_df_pull_push): 2x2 sums, weights capped at 1
+kernel void
+depthfocus_pull(global const float4 *f0, global const float4 *f1, const int w, const int h,
+                global float4 *c0, global float4 *c1, const int cw, const int ch)
+{
+  const int x = get_global_id(0), y = get_global_id(1);
+  if(x >= cw || y >= ch) return;
+  float4 a0 = (float4)0.0f, a1 = (float4)0.0f;
+  for(int j = 0; j < 2; j++)
+    for(int i = 0; i < 2; i++)
+    {
+      const int xx = 2 * x + i, yy = 2 * y + j;
+      if(xx >= w || yy >= h) continue;
+      a0 += f0[yy * w + xx];
+      a1 += f1[yy * w + xx];
+    }
+  const float s = a0.w > 1.0f ? 1.0f / a0.w : 1.0f;
+  c0[y * cw + x] = a0 * s;
+  c1[y * cw + x] = a1 * s;
+}
+
+// the 1x1 top of the pyramid: plain values, weight 1
+kernel void
+depthfocus_pull_top(global float4 *f0, global float4 *f1)
+{
+  if(get_global_id(0) != 0) return;
+  const float wt = f0[0].w;
+  f0[0] = wt > 0.0f ? (float4)(f0[0].xyz / wt, 1.0f) : (float4)(0.0f, 0.0f, 0.0f, 1.0f);
+  f1[0] = wt > 0.0f ? (float4)(f1[0].xyz / wt, 0.0f) : (float4)0.0f;
+}
+
+// push: fill the missing weight with the bilinear upsampled coarse level
+kernel void
+depthfocus_push(global float4 *f0, global float4 *f1, const int w, const int h,
+                global const float4 *c0, global const float4 *c1, const int cw, const int ch)
+{
+  const int x = get_global_id(0), y = get_global_id(1);
+  if(x >= w || y >= h) return;
+  const int i = y * w + x;
+  const float4 p0 = f0[i], p1 = f1[i];
+  const float sum = p0.w;
+  const float wt = fmin(sum, 1.0f);
+  const float fy = (y + 0.5f) * 0.5f - 0.5f, fx = (x + 0.5f) * 0.5f - 0.5f;
+  const int y0 = (int)floor(fy), x0 = (int)floor(fx);
+  const float wy = fy - y0, wx = fx - x0;
+  float4 u0 = (float4)0.0f, u1 = (float4)0.0f;
+  for(int j = 0; j < 2; j++)
+    for(int ii = 0; ii < 2; ii++)
+    {
+      const int yy = clamp(y0 + j, 0, ch - 1), xx = clamp(x0 + ii, 0, cw - 1);
+      const float kk = (j ? wy : 1.0f - wy) * (ii ? wx : 1.0f - wx);
+      u0 += kk * c0[yy * cw + xx];
+      u1 += kk * c1[yy * cw + xx];
+    }
+  const float4 own0 = sum > 0.0f ? p0 / sum : (float4)0.0f, own1 = sum > 0.0f ? p1 / sum : (float4)0.0f;
+  f0[i] = (float4)(wt * own0.xyz + (1.0f - wt) * u0.xyz, 1.0f);
+  f1[i] = (float4)(wt * own1.xyz + (1.0f - wt) * u1.xyz, 0.0f);
+}
+
+/* exact distance transform (_df_distance), phase 1: per column, distance to
+   the nearest pixel at or beyond layer k */
+kernel void
+depthfocus_edt_columns(global const float *tl, const int w, const int h, const int k, global int *g)
+{
+  const int x = get_global_id(0);
+  if(x >= w) return;
+  const int inf = w + h;
+  int prev = (int)tl[x] <= k ? 0 : inf;
+  g[x] = prev;
+  for(int y = 1; y < h; y++)
+  {
+    prev = (int)tl[y * w + x] <= k ? 0 : (prev >= inf ? inf : prev + 1);
+    g[y * w + x] = prev;
+  }
+  for(int y = h - 2; y >= 0; y--)
+    if(g[(y + 1) * w + x] < g[y * w + x]) g[y * w + x] = g[(y + 1) * w + x] + 1;
+}
+
+static inline int df_floordiv(const int a, const int b)
+{
+  const int q = a / b;
+  return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+
+// phase 2: per row, lower envelope of parabolas (s, t: scratch, w per row)
+kernel void
+depthfocus_edt_rows(global const int *g_all, const int w, const int h, global int *s_all, global int *t_all,
+                    global float *d_all)
+{
+  const int y = get_global_id(0);
+  if(y >= h) return;
+  global const int *g = g_all + y * w;
+  global int *s = s_all + y * w, *t = t_all + y * w;
+  global float *d = d_all + y * w;
+  const int inf = w + h, m = w;
+#define DF_F(x, i) (((x) - (i)) * ((x) - (i)) + g[i] * g[i])
+  int q = 0;
+  s[0] = 0;
+  t[0] = 0;
+  for(int u = 1; u < m; u++)
+  {
+    while(q >= 0 && DF_F(t[q], s[q]) > DF_F(t[q], u)) q--;
+    if(q < 0)
+    {
+      q = 0;
+      s[0] = u;
+    }
+    else
+    {
+      const int wv = 1 + df_floordiv(u * u - s[q] * s[q] + g[u] * g[u] - g[s[q]] * g[s[q]], 2 * (u - s[q]));
+      if(wv < m)
+      {
+        q++;
+        s[q] = u;
+        t[q] = wv;
+      }
+    }
+  }
+  for(int u = m - 1; u >= 0; u--)
+  {
+    const int D = DF_F(u, s[q]);
+    d[u] = D >= inf * inf ? 1e30f : sqrt((float)D);
+    if(u == t[q]) q--;
+  }
+#undef DF_F
+}
+
+/* the sources of layer k (premultiplied) and their ellipses; holes: whether
+   fill and dist are valid (there are nearer layers) */
+kernel void
+depthfocus_layer(global const float *tl, global const float4 *col, global const float4 *ell,
+                 global const float4 *f0, global const float4 *f1, global const float *dist, const int n,
+                 const int k, const float rmax, global float4 *src, global float4 *sell)
+{
+  const int i = get_global_id(0);
+  if(i >= n) return;
+  const float t = tl[i];
+  const int lo = (int)t;
+  const float fr = t - lo;
+  float a;
+  float4 c, e;
+  if(lo == k) { a = 1.0f; c = col[i]; e = ell[i]; }
+  else if(lo == k - 1 && fr > 0.0f) { a = fr; c = col[i]; e = ell[i]; }
+  else if(lo > k)
+  {
+    e = f1[i];
+    a = dist[i] <= rmax + 0.5f * df_major_diameter(e) + 2.0f ? 1.0f : 0.0f;
+    c = f0[i];
+  }
+  else { a = 0.0f; c = col[i]; e = ell[i]; }
+  src[i] = (float4)(a * c.xyz, a);
+  sell[i] = (float4)(e.xyz, 0.0f);
+}
+
+// over: acc = blur + (1 - alpha_blur) acc
+kernel void
+depthfocus_over(global const float4 *blur, global float4 *acc, const int n)
+{
+  const int i = get_global_id(0);
+  if(i >= n) return;
+  const float4 b = blur[i];
+  acc[i] = b + (1.0f - fmin(b.w, 1.0f)) * acc[i];
+}
+
+/* normalise by the composite alpha and crop: out (ow x oh) is acc from
+   (ox, oy); the alpha comes from the input */
+kernel void
+depthfocus_finish(global const float4 *acc, global const float4 *in, const int w, global float4 *out,
+                  const int ow, const int oh, const int ox, const int oy)
+{
+  const int x = get_global_id(0), y = get_global_id(1);
+  if(x >= ow || y >= oh) return;
+  const int i = (y + oy) * w + x + ox;
+  const float4 a = acc[i];
+  const float s = a.w > 1e-6f ? 1.0f / a.w : 0.0f;
+  out[y * ow + x] = (float4)(a.xyz * s, in[i].w);
+}

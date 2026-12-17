@@ -807,37 +807,77 @@ static inline void _df_pull_push(float *const restrict buf, const int w, const i
   DF_FREE(coarse);
 }
 
-/* in place: 0 stays 0, other pixels get the chamfer distance (px) to the
-   nearest 0 */
-static inline void _df_distance(float *const restrict d, const int w, const int h)
+/* exact Euclidean distance transform (Meijster, Roerdink and Hesselink, "A
+   general algorithm for computing distance transforms in linear time",
+   2000), in integers so that the OpenCL version (depthfocus.cl) gives the
+   same result. zero[i] != 0 marks the pixels the distance is measured to;
+   d receives the distance (px), 1e30 where there is none. g (int, w x h)
+   and st (int, 2 x w per thread) are scratch. */
+static inline int _df_floordiv(const int a, const int b)
 {
-  const float a = 1.0f, b = 1.41421356f;
-  for(int y = 0; y < h; y++)
-    for(int x = 0; x < w; x++)
+  const int q = a / b;
+  return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+
+static inline void _df_edt_row(const int *const restrict g, const int m, const int inf, int *const restrict s,
+                               int *const restrict t, float *const restrict d)
+{
+#define _DF_F(x, i) (((x) - (i)) * ((x) - (i)) + g[i] * g[i])
+  int q = 0;
+  s[0] = 0;
+  t[0] = 0;
+  for(int u = 1; u < m; u++)
+  {
+    while(q >= 0 && _DF_F(t[q], s[q]) > _DF_F(t[q], u)) q--;
+    if(q < 0)
     {
-      float *p = d + (size_t)y * w + x;
-      if(*p == 0.0f) continue;
-      if(x > 0) *p = fminf(*p, p[-1] + a);
-      if(y > 0)
+      q = 0;
+      s[0] = u;
+    }
+    else
+    {
+      const int wv = 1 + _df_floordiv(u * u - s[q] * s[q] + g[u] * g[u] - g[s[q]] * g[s[q]], 2 * (u - s[q]));
+      if(wv < m)
       {
-        *p = fminf(*p, p[-w] + a);
-        if(x > 0) *p = fminf(*p, p[-w - 1] + b);
-        if(x + 1 < w) *p = fminf(*p, p[-w + 1] + b);
+        q++;
+        s[q] = u;
+        t[q] = wv;
       }
     }
-  for(int y = h - 1; y >= 0; y--)
-    for(int x = w - 1; x >= 0; x--)
-    {
-      float *p = d + (size_t)y * w + x;
-      if(*p == 0.0f) continue;
-      if(x + 1 < w) *p = fminf(*p, p[1] + a);
-      if(y + 1 < h)
-      {
-        *p = fminf(*p, p[w] + a);
-        if(x + 1 < w) *p = fminf(*p, p[w + 1] + b);
-        if(x > 0) *p = fminf(*p, p[w - 1] + b);
-      }
-    }
+  }
+  for(int u = m - 1; u >= 0; u--)
+  {
+    const int D = _DF_F(u, s[q]);
+    d[u] = D >= inf * inf ? 1e30f : sqrtf((float)D);
+    if(u == t[q]) q--;
+  }
+#undef _DF_F
+}
+
+static inline void _df_distance(const unsigned char *const restrict zero, const int w, const int h,
+                                int *const restrict g, float *const restrict d)
+{
+  // larger than any distance in the image; inf^2 + w^2 still fits an int
+  const int inf = w + h;
+  _DF_OMP(parallel for schedule(static))
+  for(int x = 0; x < w; x++)
+  {
+    // distance to the nearest zero in the column, two sweeps
+    int *gc = g + x;
+    gc[0] = zero[x] ? 0 : inf;
+    for(int y = 1; y < h; y++)
+      gc[(size_t)y * w] = zero[(size_t)y * w + x] ? 0 : (gc[(size_t)(y - 1) * w] >= inf ? inf : gc[(size_t)(y - 1) * w] + 1);
+    for(int y = h - 2; y >= 0; y--)
+      if(gc[(size_t)(y + 1) * w] < gc[(size_t)y * w]) gc[(size_t)y * w] = gc[(size_t)(y + 1) * w] + 1;
+  }
+  _DF_OMP(parallel)
+  {
+    int *st = malloc(sizeof(int) * 2 * w);
+    _DF_OMP(for schedule(static))
+    for(int y = 0; y < h; y++)
+      _df_edt_row(g + (size_t)y * w, w, inf, st, st + w, d + (size_t)y * w);
+    free(st);
+  }
 }
 
 /* render: in (RGBA), depth (z-depth, m), ell (px^2, 3 per pixel), out (RGBA) */
@@ -900,6 +940,8 @@ static inline void dt_depthfocus_render(const float *const restrict in, const fl
   float *fill = DF_ALLOC(sizeof(float) * 7 * n);     // pull-push: rgb, ellipse, weight
   float *blur = DF_ALLOC(sizeof(float) * 4 * n);
   float *dist = DF_ALLOC(sizeof(float) * n);
+  unsigned char *zero = DF_ALLOC(n);
+  int *gcol = DF_ALLOC(sizeof(int) * n);
   memset(acc, 0, sizeof(float) * 4 * n);
   float rmax = 0.0f;
   for(size_t i = 0; i < n; i++) rmax = fmaxf(rmax, 0.5f * _df_major_diameter(E + 3 * i));
@@ -932,8 +974,8 @@ static inline void dt_depthfocus_render(const float *const restrict in, const fl
       // the layers in front stay opaque after blurring except within their
       // blur radius of the hole's edge, so filled pixels farther in than
       // that plus their own radius cannot show
-      for(size_t i = 0; i < n; i++) dist[i] = (int)t[i] > k ? 1e30f : 0.0f;
-      _df_distance(dist, w, h);
+      for(size_t i = 0; i < n; i++) zero[i] = (int)t[i] <= k;
+      _df_distance(zero, w, h, gcol, dist);
     }
 
     _DF_OMP(parallel for schedule(static))
@@ -985,6 +1027,8 @@ static inline void dt_depthfocus_render(const float *const restrict in, const fl
   DF_FREE(fill);
   DF_FREE(blur);
   DF_FREE(dist);
+  DF_FREE(zero);
+  DF_FREE(gcol);
 }
 
 /* ------------------------------------------------------------------------

@@ -22,8 +22,9 @@ overlays. Checks:
 
   cache     a second export finds the cached depth (no inference)
   stale     a history that rotates the image (flip, a geometry module
-            before depthfocus) makes the depth out of date: with the
-            preference off the module must skip, and log so
+            before depthfocus) makes the depth out of date: the export
+            must render with the old depth, as the darkroom does, log a
+            warning and run no inference
   preview   full-size export vs a quarter-size one, module on and off;
             the module's share of the difference is on minus off
 
@@ -334,7 +335,7 @@ def do_image(name, width, results):
     write_xmp(xmp, flip=6, f_number=SHEET_FNUMBER)
     t, text, _ = darktable(name, xmp, os.path.join(od, f"{name}_stale.jpg"), width, estimate=False,
                            log=os.path.join(lg, f"{name}_stale.log"))
-    r["stale"] = {"skipped": "no up-to-date depth, module skipped" in text,
+    r["stale"] = {"warned": "depth out of date" in text and "module skipped" not in text,
                   "inference_ran": bool(re.search(r"\[depth\] \S+: \d+x\d+ in", text))}
     results.append(r)
     return cache, lens
@@ -406,10 +407,10 @@ def write_index(results, preview):
                       for x in r["renders"])
             + "</table>")
     checks = "<table><tr><th>image</th><th>first export: inference</th><th>second export: inference</th>" \
-             "<th>rotated (flip): module skipped</th><th>rotated: inference</th></tr>" + "".join(
+             "<th>rotated (flip): old depth used, warned</th><th>rotated: inference</th></tr>" + "".join(
         f"<tr><td>{r['name']}</td><td>{'ran, %.2f s' % r['estimate']['inference_s'] if r['estimate']['ran'] else 'cached'}</td>"
         f"<td>{'ran (FAIL)' if r['cache']['inference_ran'] else 'none (cache hit)'}</td>"
-        f"<td>{'yes' if r['stale']['skipped'] else 'no (FAIL)'}</td>"
+        f"<td>{'yes' if r['stale']['warned'] else 'no (FAIL)'}</td>"
         f"<td>{'ran (FAIL)' if r['stale']['inference_ran'] else 'none'}</td></tr>" for r in results) + "</table>"
     prev = ""
     for p in preview:

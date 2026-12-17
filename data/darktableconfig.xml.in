@@ -1806,7 +1806,7 @@
     <type>bool</type>
     <default>false</default>
     <shortdescription>depth focus: estimate depth on export if missing</shortdescription>
-    <longdescription>when an image with the depth focus module is exported without an up-to-date depth map, estimate the depth first. otherwise the module leaves the image unchanged and logs a warning. estimating the depth can take minutes without a GPU.</longdescription>
+    <longdescription>when an image with the depth focus module is exported without a depth map, estimate the depth first. otherwise the module leaves the image unchanged and logs a warning. an out-of-date depth map is used as in the darkroom. estimating the depth can take minutes without a GPU.</longdescription>
   </dtconfig>
   <dtconfig prefs="darkroom" section="modules">
     <name>plugins/darkroom/hide_default_presets</name>

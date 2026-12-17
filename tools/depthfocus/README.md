@@ -98,11 +98,13 @@ modules (lens correction, rotation, perspective) and before crop.
 The info line shows focus, lens, depth of field or, with tilt, the hinge
 distance and plane angle.
 
-Exports use the cached depth. With no up-to-date depth the module leaves
-the image unchanged and logs `[depthfocus] image N: no up-to-date depth,
-module skipped`, unless the preference
-`plugins/darkroom/depthfocus/estimate_on_export` (darkroom > modules,
-default off) is set; then the export estimates it first.
+Exports use the cached depth, also when it is out of date, so that they
+match the darkroom; they log `[depthfocus] image N: depth out of date
+(geometry changed since it was estimated), rendered with it as in the
+darkroom`. With no depth at all the module leaves the image unchanged and
+logs `[depthfocus] image N: no depth, module skipped`, unless the
+preference `plugins/darkroom/depthfocus/estimate_on_export` (darkroom >
+modules, default off) is set; then the export estimates it first.
 
 ## Tests
 
@@ -290,7 +292,7 @@ CPU-only systems (2.5-5 s instead of about 50 s). Both stay installable.
 | check | result |
 |---|---|
 | depth cache | first export runs inference (1.61-1.64 s), the second hits the cache |
-| out of date | after a flip before the module, the export skips the module and logs it |
+| out of date | after a flip before the module, the export renders with the old depth, as the darkroom does, and logs it |
 | preview vs export (DSC00057, full size downscaled vs 1758 px) | module on: mean 0.89, p99 9 of 255; module off: mean 1.36, p99 12 (darktable's own scaling) |
 | 3-point solves | DSC00057 ground tilt 4.41 deg, hinge 0.65 m; DSCF5411 0.99 deg, 1.57 m; DSCF5282 3.73 deg; blur at the points below 1e-12 px |
 

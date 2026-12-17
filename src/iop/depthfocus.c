@@ -577,17 +577,16 @@ static _depth_entry_t *_depth_for_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_i
   const gboolean is_export = pipe->type & DT_DEV_PIXELPIPE_EXPORT;
 
   _depth_entry_t *e = _depth_acquire(gd, imgid);
-  // the darkroom uses a stale depth until the user recomputes it, and its
-  // history may change under the pipe: the hash is only checked on export
   if(is_export)
   {
+    // an export renders with the depth the darkroom shows, out of date or
+    // not, so that it never differs from what the user saw; only a missing
+    // depth is estimated (with the preference) or skips the module
     const dt_hash_t hash = _geometry_hash(self->dev, self->iop_order, imgid);
     dt_print(DT_DEBUG_AI, "[depthfocus] image %d: geometry hash %" PRIx64 ", depth %" PRIx64, imgid,
              (uint64_t)hash, e && e->map ? (uint64_t)e->map->hash : (uint64_t)0);
-    if((!e || (!e->override && e->map->hash != hash)) && dt_conf_get_bool(CONF_ESTIMATE_ON_EXPORT))
+    if(!e && dt_conf_get_bool(CONF_ESTIMATE_ON_EXPORT))
     {
-      _depth_release(gd, e);
-      e = NULL;
       const _job_t j = { .gd = gd, .imgid = imgid, .history_end = 0, .iop_order = self->iop_order,
                          .hash = hash };
       const gint cancel = 0;
@@ -598,14 +597,13 @@ static _depth_entry_t *_depth_for_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_i
         e = _depth_acquire(gd, imgid);
       }
     }
-    if(e && !e->override && e->map->hash != hash)
-    {
-      _depth_release(gd, e);
-      e = NULL;
-    }
+    if(!e)
+      dt_print(DT_DEBUG_ALWAYS, "[depthfocus] image %d: no depth, module skipped", imgid);
+    else if(!e->override && e->map->hash != hash)
+      dt_print(DT_DEBUG_ALWAYS,
+               "[depthfocus] image %d: depth out of date (geometry changed since it was estimated),"
+               " rendered with it as in the darkroom", imgid);
   }
-  if(!e && is_export)
-    dt_print(DT_DEBUG_ALWAYS, "[depthfocus] image %d: no up-to-date depth, module skipped", imgid);
   return e;
 }
 

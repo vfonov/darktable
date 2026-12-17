@@ -193,17 +193,25 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 // geometry of the module input: the enabled distortion modules before this
 // one (also hashed by the object mask, src/develop/masks/object.c).
 // Exposure or color changes do not invalidate the depth.
-static dt_hash_t _geometry_hash(GList *iop, const double order, const dt_imgid_t imgid)
+static dt_hash_t _geometry_hash(const dt_develop_t *dev, const double order, const dt_imgid_t imgid)
 {
+  // from the history, not the modules: an export dev applies the history
+  // to the pipe only, its modules keep their defaults (no
+  // dt_dev_pop_history_items on that path)
   dt_hash_t h = dt_hash(DT_INITHASH, &imgid, sizeof(imgid));
-  for(GList *l = iop; l; l = g_list_next(l))
+  for(const GList *l = dev->iop; l; l = g_list_next(l))
   {
     const dt_iop_module_t *m = l->data;
-    if(m->enabled && m->iop_order < order && (m->operation_tags() & IOP_TAG_DISTORT))
+    if(m->iop_order >= order || !(m->operation_tags() & IOP_TAG_DISTORT)) continue;
+    const dt_dev_history_item_t *last = NULL;
+    int k = 0;
+    for(const GList *hl = dev->history; hl && k < dev->history_end; hl = g_list_next(hl), k++)
+      if(((dt_dev_history_item_t *)hl->data)->module == m) last = hl->data;
+    if(last && last->enabled)
     {
       h = dt_hash(h, m->op, strlen(m->op));
       h = dt_hash(h, &m->multi_priority, sizeof(m->multi_priority));
-      h = dt_hash(h, m->params, m->params_size);
+      h = dt_hash(h, last->params, m->params_size);
     }
   }
   return h;
@@ -552,7 +560,9 @@ void process(dt_iop_module_t *self,
   // history may change under the pipe: the hash is only checked on export
   if(is_export)
   {
-    const dt_hash_t hash = _geometry_hash(self->dev->iop, self->iop_order, imgid);
+    const dt_hash_t hash = _geometry_hash(self->dev, self->iop_order, imgid);
+    dt_print(DT_DEBUG_AI, "[depthfocus] image %d: geometry hash %" PRIx64 ", depth %" PRIx64, imgid,
+             (uint64_t)hash, e && e->map ? (uint64_t)e->map->hash : (uint64_t)0);
     if((!e || (!e->override && e->map->hash != hash)) && dt_conf_get_bool(CONF_ESTIMATE_ON_EXPORT))
     {
       _depth_release(gd, e);
@@ -903,7 +913,7 @@ static void _start_estimation(dt_iop_module_t *self)
   j->imgid = imgid;
   j->history_end = self->dev->history_end;
   j->iop_order = self->iop_order;
-  j->hash = _geometry_hash(self->dev->iop, self->iop_order, imgid);
+  j->hash = _geometry_hash(self->dev, self->iop_order, imgid);
   dt_job_t *job = dt_control_job_create(_estimate_job_run, "depth focus: estimate depth");
   dt_control_job_set_params(job, j, g_free);
   dt_control_job_add_progress(job, _("estimating depth"), TRUE);
@@ -1219,7 +1229,7 @@ static void _update_info(dt_iop_module_t *self)
     status = g_strdup(_("depth from DT_DEPTHFOCUS_DEPTH"));
   else
   {
-    const gboolean stale = e->map->hash != _geometry_hash(self->dev->iop, self->iop_order, imgid);
+    const gboolean stale = e->map->hash != _geometry_hash(self->dev, self->iop_order, imgid);
     status = g_strdup_printf(_("%s, %.1f s%s"), e->map->model_id, e->map->seconds,
                              stale ? _("\ndepth out of date (geometry changed): recompute") : "");
   }

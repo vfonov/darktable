@@ -44,11 +44,9 @@ int main(int argc, char **argv)
 
   // the cache goes inside the configdir too, never to ~/.cache/darktable
   gchar *cachedir = g_build_filename(configdir, "cache", NULL);
-  // OpenCL is not needed here; with the container's cuda-compat libcuda
-  // (needed for darktable's CUDA check) the NVIDIA OpenCL driver crashes
   char *dt_argv[] = { "test_depth_task", "--configdir", (char *)configdir, "--cachedir", cachedir,
-                      "--disable-opencl", "-d", "ai", NULL };
-  if(dt_init(8, dt_argv, FALSE, FALSE, NULL))
+                      "-d", "ai", "-d", "opencl", NULL };
+  if(dt_init(9, dt_argv, FALSE, FALSE, NULL))
   {
     fprintf(stderr, "dt_init failed\n");
     return 1;

@@ -1,0 +1,48 @@
+# depthfocus
+
+Depth-based refocusing with tilt and swing for darktable. This file grows
+into the full README (build, model installation, use, tests, validation
+numbers) as the work proceeds; for now it records the environment notes.
+
+## Local changes outside the module
+
+### CUDA driver/runtime check (`src/ai/backend_onnx.c`)
+
+darktable's `_check_cuda_driver_compat()` disables the CUDA execution
+provider when the CUDA version of the driver is lower than that of the
+CUDA runtime library (`cudaDriverGetVersion() < cudaRuntimeGetVersion()`),
+because ONNX Runtime aborts on a driver that is too old. It compares
+major and minor versions.
+
+In the dev container the host driver (580) supports CUDA 13.0 and the
+runtime is 13.4, so the check falls back to the CPU, although CUDA's
+minor version compatibility runs any 13.x runtime on a 13.0 driver
+(ONNX Runtime 1.32 from Python runs its CUDA provider on this combination,
+and darktable's result matches it).
+
+Local change: with the environment variable
+
+    DT_AI_CUDA_ALLOW_MINOR_MISMATCH=1
+
+a driver with the same major version as the runtime is accepted (logged
+with `-d ai`). Without the variable, or with any other value, the check
+is exactly upstream's. Nothing sets the variable in the build or in
+darktable; a build on a system with a current driver behaves as before.
+
+Measured (Depth Pro fp32, 1536x1024 depth grid, RTX 3090): CUDA 1.7 s,
+CPU 48-53 s.
+
+### Running darktable in the dev container
+
+- `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH` makes the
+  host driver's libraries win over the container's cuda-compat package
+  (`/etc/ld.so.conf.d/00-compat-*.conf`). With cuda-compat, NVIDIA OpenCL
+  crashes in `libnvidia-ptxjitcompiler` and darktable's CUDA check sees a
+  13.4 driver. Removing cuda-compat from the image makes this unnecessary.
+- `DT_ORT_LIBRARY=/home/vfonov/venv/lib/python3.14/site-packages/onnxruntime/capi/libonnxruntime.so.1.32.0`
+  selects the GPU build of ONNX Runtime; darktable's bundled one is
+  CPU-only.
+- `DT_AI_CUDA_ALLOW_MINOR_MISMATCH=1`, see above.
+- always `--configdir tools/depthfocus/work/dt-config --cachedir
+  tools/depthfocus/work/dt-config/cache`: a throwaway configdir under
+  /app (/tmp is cleaned), never the real library or cache.

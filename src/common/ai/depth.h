@@ -61,6 +61,11 @@ typedef struct dt_depth_map_t
   double seconds;             // inference time
 } dt_depth_map_t;
 
+/* id of the active model of task "depth" (g_free it); with none
+   selected, the first installed depth model becomes the active one. NULL
+   if no depth model is installed */
+char *dt_depth_active_model(void);
+
 /* load the given model (NULL: the active model of task "depth") with the
    configured execution provider. NULL if no model or loading failed */
 dt_depth_context_t *dt_depth_load(dt_ai_environment_t *env,

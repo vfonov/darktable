@@ -68,12 +68,35 @@ struct dt_depth_context_t
 static const float _imagenet_mean[3] = { 0.485f, 0.456f, 0.406f };
 static const float _imagenet_std[3] = { 0.229f, 0.224f, 0.225f };
 
+char *dt_depth_active_model(void)
+{
+  char *id = dt_ai_models_get_active_for_task(TASK_KEY);
+  if(id && id[0]) return id;
+  g_free(id);
+  // no depth model is in the download registry, so none is ever "default"
+  // and the fallback above never applies: like a .dtmodel install
+  // (_activate_if_unset in ai_models.c), activate the first installed one
+  const int count = dt_ai_models_get_count();
+  for(int i = 0; i < count && !id; i++)
+  {
+    dt_ai_model_t *m = dt_ai_models_get_by_index(i);
+    if(m && m->task && !strcmp(m->task, TASK_KEY) && m->status == DT_AI_MODEL_DOWNLOADED)
+      id = g_strdup(m->id);
+    dt_ai_model_free(m);
+  }
+  if(id)
+  {
+    dt_print(DT_DEBUG_AI, "[depth] no active model for task '%s', activating '%s'", TASK_KEY, id);
+    dt_ai_models_set_active_for_task(TASK_KEY, id);
+  }
+  return id;
+}
+
 dt_depth_context_t *dt_depth_load(dt_ai_environment_t *env,
                                   const char *model_id)
 {
   if(!env) return NULL;
-  char *id = model_id ? g_strdup(model_id)
-                      : dt_ai_models_get_active_for_task(TASK_KEY);
+  char *id = model_id ? g_strdup(model_id) : dt_depth_active_model();
   if(!id || !id[0])
   {
     dt_print(DT_DEBUG_AI, "[depth] no active model for task '%s'", TASK_KEY);

@@ -857,8 +857,18 @@ static dt_depth_map_t *_estimate(const _job_t *j, dt_job_t *job, const gint *can
       if(ctx) map = dt_depth_estimate(ctx, rgb, gw, gh, 4, f_px_grid, cancel);
     }
   }
+  else if(!env)
+    dt_control_log(_("depth focus: AI features are disabled, enable them in preferences > AI"));
   else if(!ctx)
-    dt_control_log(_("depth focus: no depth model, install one and select it in preferences > AI"));
+  {
+    char *id = dt_depth_active_model();
+    if(id)
+      dt_control_log(_("depth focus: cannot load the depth model '%s', start darktable with -d ai for details"),
+                     id);
+    else
+      dt_control_log(_("depth focus: no depth model, install one and select it in preferences > AI"));
+    g_free(id);
+  }
   dt_depth_free(ctx);
   if(env) dt_ai_env_destroy(env);
   dt_free_align(rgb);

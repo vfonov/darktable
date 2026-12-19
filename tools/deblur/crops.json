@@ -1,0 +1,115 @@
+{
+  "DSC00057": {
+    "note": "Sony A7C II, 50 mm f/2, focus reported at infinity; people at about 9 m.",
+    "crops": [
+      [
+        0.405,
+        0.125,
+        0.05,
+        0.05
+      ],
+      [
+        0.39,
+        0.31,
+        0.06,
+        0.06
+      ],
+      [
+        0.055,
+        0.265,
+        0.05,
+        0.05
+      ],
+      [
+        0.42,
+        0.165,
+        0.12,
+        0.05
+      ]
+    ]
+  },
+  "DSCF5282": {
+    "note": "Fuji X-E4, 27 mm f/4.5, sunset; nothing is defocused much (a sharp, deep scene).",
+    "crops": [
+      [
+        0.03,
+        0.62,
+        0.06,
+        0.04
+      ],
+      [
+        0.205,
+        0.685,
+        0.05,
+        0.05
+      ],
+      [
+        0.395,
+        0.405,
+        0.07,
+        0.05
+      ],
+      [
+        0.285,
+        0.77,
+        0.07,
+        0.06
+      ]
+    ]
+  },
+  "DSCF5411": {
+    "note": "Fuji X-E4, 27 mm f/2.8 (the camera JPEG is monochrome; darktable renders color); people in the middle distance, shelves and wall behind. People at about 6.5 m.",
+    "crops": [
+      [
+        0.32,
+        0.31,
+        0.06,
+        0.06
+      ],
+      [
+        0.425,
+        0.325,
+        0.05,
+        0.05
+      ],
+      [
+        0.095,
+        0.37,
+        0.07,
+        0.06
+      ],
+      [
+        0.705,
+        0.41,
+        0.05,
+        0.06
+      ]
+    ]
+  },
+  "_details": {
+    "note": "2x nearest crops, pixel boxes, for detail_2x.jpg",
+    "boxes": [
+      [
+        "DSCF5411",
+        2700,
+        1180,
+        2950,
+        1400
+      ],
+      [
+        "DSCF5411",
+        4300,
+        1650,
+        4550,
+        1870
+      ],
+      [
+        "DSC00057",
+        2850,
+        600,
+        3100,
+        820
+      ]
+    ]
+  }
+}

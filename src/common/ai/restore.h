@@ -98,6 +98,19 @@ void dt_restore_env_destroy(dt_restore_env_t *env);
 // @return context handle, or NULL if no model available
 dt_restore_context_t *dt_restore_load_denoise(dt_restore_env_t *env);
 
+// @brief load defocus deblur model (scale 1x, task "deblur")
+//
+// loads model.onnx of the active "deblur" model. the RGB pipeline is
+// the one of denoise (sRGB-encoded input, wide-gamut pass-through);
+// the manifest's "overlap", "pad_multiple" and "tile_blend": "linear"
+// attributes select flush tiles blended with linear ramps
+// @param env environment handle
+// @return context handle, or NULL if no model available
+dt_restore_context_t *dt_restore_load_deblur(dt_restore_env_t *env);
+
+// @brief id of the model loaded in ctx (owned by ctx), or NULL
+const char *dt_restore_get_model_id(const dt_restore_context_t *ctx);
+
 // @brief load raw-denoise bayer model (scale 1x)
 //
 // raw denoise reuses the full scale==1 denoise pipeline (tile size,
@@ -245,6 +258,11 @@ gboolean dt_restore_rawdenoise_available(dt_restore_env_t *env);
 // @param env environment handle
 // @return TRUE if an upscale model is configured and present
 gboolean dt_restore_upscale_available(dt_restore_env_t *env);
+
+// @brief check if a deblur model is available
+// @param env environment handle
+// @return TRUE if a deblur model is configured and present
+gboolean dt_restore_deblur_available(dt_restore_env_t *env);
 
 // --- tile size ---
 

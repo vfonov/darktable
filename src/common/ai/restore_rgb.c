@@ -195,11 +195,15 @@ void dt_restore_set_preserve_wide_gamut(dt_restore_context_t *ctx, gboolean pres
   if(ctx) ctx->preserve_wide_gamut = preserve;
 }
 
-int dt_restore_run_patch(dt_restore_context_t *ctx,
-                         const float *in_patch,
-                         int w, int h,
-                         float *out_patch,
-                         int scale)
+// raw_output: leave the model output in the model's encoding (sRGB,
+// shadow boost applied) for callers that blend tiles first and convert
+// afterwards with _model_to_wp()
+static int _run_patch(dt_restore_context_t *ctx,
+                      const float *in_patch,
+                      int w, int h,
+                      float *out_patch,
+                      int scale,
+                      const gboolean raw_output)
 {
   if(!ctx || !ctx->ai_ctx) return 1;
   const size_t in_pixels = (size_t)w * h * 3;
@@ -221,7 +225,7 @@ int dt_restore_run_patch(dt_restore_context_t *ctx,
   // only allocate the gamut mask when denoise pass-through is requested
   const gboolean need_gamut_mask
     = ctx->has_profile && scale == 1 && ctx->preserve_wide_gamut;
-  if(need_gamut_mask)
+  if(need_gamut_mask && !raw_output)
   {
     in_gamut_mask = g_try_malloc(plane);
     if(!in_gamut_mask)
@@ -335,7 +339,7 @@ int dt_restore_run_patch(dt_restore_context_t *ctx,
                       &output, 1);
   g_free(srgb_in);
   g_free(noise_map);
-  if(ret != 0)
+  if(ret != 0 || raw_output)
   {
     g_free(in_gamut_mask);
     return ret;
@@ -498,6 +502,69 @@ int dt_restore_run_patch(dt_restore_context_t *ctx,
   return 0;
 }
 
+int dt_restore_run_patch(dt_restore_context_t *ctx,
+                         const float *in_patch,
+                         int w, int h,
+                         float *out_patch,
+                         int scale)
+{
+  return _run_patch(ctx, in_patch, w, h, out_patch, scale, FALSE);
+}
+
+// one pixel of model output (sRGB-encoded, 3 floats) back to the working
+// profile, with the per-pixel rules of _run_patch() for scale 1: an
+// original pixel (RGBA, working profile) outside the sRGB gamut passes
+// through when preserve_wide_gamut is set. the 5x5 luminance smoothing
+// that _run_patch() applies to those pixels is left out: it needs the
+// neighbours' final values, which a scanline does not have
+static inline void _model_to_wp(const dt_restore_context_t *ctx,
+                                const float *model,
+                                const float *orig,
+                                float *out)
+{
+  const gboolean boost = ctx->shadow_boost;
+  if(ctx->has_profile)
+  {
+    if(ctx->preserve_wide_gamut)
+    {
+      const float *M = ctx->wp_to_srgb;
+      const float m = 0.01f;
+      for(int c = 0; c < 3; c++)
+      {
+        const float v = M[3 * c] * orig[0] + M[3 * c + 1] * orig[1] + M[3 * c + 2] * orig[2];
+        if(v < -m || v > 1.0f + m)
+        {
+          out[0] = orig[0];
+          out[1] = orig[1];
+          out[2] = orig[2];
+          return;
+        }
+      }
+    }
+    float sr = _srgb_to_linear(model[0]);
+    float sg = _srgb_to_linear(model[1]);
+    float sb = _srgb_to_linear(model[2]);
+    if(boost) { sr *= sr; sg *= sg; sb *= sb; }
+    const float *Mi = ctx->srgb_to_wp;
+    out[0] = Mi[0] * sr + Mi[1] * sg + Mi[2] * sb;
+    out[1] = Mi[3] * sr + Mi[4] * sg + Mi[5] * sb;
+    out[2] = Mi[6] * sr + Mi[7] * sg + Mi[8] * sb;
+  }
+  else
+  {
+    for(int c = 0; c < 3; c++)
+    {
+      if(ctx->preserve_wide_gamut && (orig[c] < 0.0f || orig[c] > 1.0f))
+        out[c] = orig[c];
+      else
+      {
+        const float v = _srgb_to_linear(model[c]);
+        out[c] = boost ? v * v : v;
+      }
+    }
+  }
+}
+
 // per-image gate for the shadow-boost curve; enable only when the image
 // has substantial near-black area to protect — bright images would only
 // pay the curve cost (minor highlight compression) for no gain;
@@ -524,6 +591,209 @@ static gboolean _image_has_deep_shadows(const float *in_data, int w, int h)
   return total > 0 && (float)dark / total >= _SHADOW_BOOST_FRACTION;
 }
 
+// tile origins along one axis for DT_RESTORE_TILE_LINEAR: a step of
+// T - O, the last tile flush with the end, one tile if the axis is not
+// longer than T. returns the count; starts holds at least
+// _linear_tile_count() entries
+static int _linear_tile_count(const int len, const int T, const int O)
+{
+  return (len <= T) ? 1 : (len - T + (T - O) - 1) / (T - O) + 1;
+}
+
+static int _linear_tile_starts(const int len, const int T, const int O, int *starts)
+{
+  if(len <= T)
+  {
+    starts[0] = 0;
+    return 1;
+  }
+  int n = 0;
+  for(int s = 0; s < len - T; s += T - O) starts[n++] = s;
+  starts[n++] = len - T;
+  return n;
+}
+
+// blending weight at index i of a tile of length n: a ramp
+// (1..k)/(k+1) over k = min(O, n/2) pixels on each side that borders
+// another tile, 1 elsewhere. never 0, so the summed weight stays positive
+static inline float _linear_ramp(const int i, const int n, const int O,
+                                 const gboolean ramp_start, const gboolean ramp_end)
+{
+  const int k = MIN(O, n / 2);
+  if(ramp_start && i < k) return (float)(i + 1) / (float)(k + 1);
+  if(ramp_end && i >= n - k) return (float)(n - i) / (float)(k + 1);
+  return 1.0f;
+}
+
+// DT_RESTORE_TILE_LINEAR driver for scale 1 models with dynamic input
+// shape. same placement, padding and blending as the export's reference
+// consumer (infer_onnx.py of the LaKDNet export), so darktable and the
+// reference give the same result on the same input: tiles flush with
+// the image edge, each tile reflect-padded on the bottom and right to a
+// multiple of pad_multiple (only when the image is smaller than a tile)
+// and blended with linear ramps across the overlap. tile rows are
+// accumulated in a band of T scanlines; the rows above the next tile
+// row's origin are final and go to the writer
+static int _process_tiled_linear(dt_restore_context_t *ctx,
+                                 const float *in_data,
+                                 const int width, const int height,
+                                 dt_restore_row_writer_t row_writer,
+                                 void *writer_data,
+                                 struct _dt_job_t *control_job)
+{
+  const int T = ctx->tile_size;
+  const int O = ctx->overlap;
+  const int M = ctx->pad_multiple;
+  const int nx = _linear_tile_count(width, T, O);
+  const int ny = _linear_tile_count(height, T, O);
+  int *xs = g_new(int, nx);
+  int *ys = g_new(int, ny);
+  _linear_tile_starts(width, T, O, xs);
+  _linear_tile_starts(height, T, O, ys);
+  const int total_tiles = nx * ny;
+
+  const int tw_max = MIN(T, width), th_max = MIN(T, height);
+  const int pw_max = (tw_max + M - 1) / M * M, ph_max = (th_max + M - 1) / M * M;
+  const size_t band_px = (size_t)th_max * width;
+
+  dt_print(DT_DEBUG_AI,
+           "[restore_rgb] linear tiling %dx%d, %dx%d grid (%d tiles, T=%d, O=%d, pad %d)",
+           width, height, nx, ny, total_tiles, T, O, M);
+
+  float *tile_in = g_try_malloc((size_t)pw_max * ph_max * 3 * sizeof(float));
+  float *tile_out = g_try_malloc((size_t)pw_max * ph_max * 3 * sizeof(float));
+  float *acc = g_try_malloc0(band_px * 3 * sizeof(float));
+  float *wsum = g_try_malloc0(band_px * sizeof(float));
+  float *scan = g_try_malloc((size_t)width * 3 * sizeof(float));
+  int res = 0;
+  gboolean cpu_fallback_done = FALSE;
+  int tile_count = 0;
+  if(!tile_in || !tile_out || !acc || !wsum || !scan)
+  {
+    res = 1;
+    goto cleanup;
+  }
+
+  for(int ty = 0; ty < ny; ty++)
+  {
+    const int y0 = ys[ty];
+    const int th = MIN(T, height - y0);
+    const int ph = (th + M - 1) / M * M;
+    for(int tx = 0; tx < nx; tx++)
+    {
+      if(control_job
+         && dt_control_job_get_state(control_job) == DT_JOB_STATE_CANCELLED)
+      {
+        res = 1;
+        goto cleanup;
+      }
+      const int x0 = xs[tx];
+      const int tw = MIN(T, width - x0);
+      const int pw = (tw + M - 1) / M * M;
+      const size_t plane = (size_t)pw * ph;
+
+      // interleaved RGBA -> planar RGB, reflecting inside the tile
+      // (numpy 'reflect': no repeated edge sample) for the padding
+      for(int dy = 0; dy < ph; dy++)
+      {
+        const float *row = in_data + ((size_t)(y0 + _mirror(dy, th)) * width + x0) * 4;
+        float *r = tile_in + (size_t)dy * pw;
+        for(int dx = 0; dx < pw; dx++)
+        {
+          const float *px = row + (size_t)_mirror(dx, tw) * 4;
+          r[dx] = px[0];
+          r[dx + plane] = px[1];
+          r[dx + 2 * plane] = px[2];
+        }
+      }
+
+      if(_run_patch(ctx, tile_in, pw, ph, tile_out, 1, TRUE) != 0)
+      {
+        // inference failure on the first tile: retry once on the CPU,
+        // as dt_restore_process_tiled does
+        if(tx == 0 && ty == 0 && !cpu_fallback_done
+           && dt_restore_reload_session_cpu(ctx))
+        {
+          dt_print(DT_DEBUG_AI, "[restore_rgb] GPU inference failed; retrying on CPU");
+          dt_control_log(_("AI deblur: GPU inference failed, falling back to CPU"));
+          cpu_fallback_done = TRUE;
+          tx--;
+          continue;
+        }
+        dt_print(DT_DEBUG_AI, "[restore_rgb] inference failed at tile %d,%d", tx, ty);
+        res = 1;
+        goto cleanup;
+      }
+
+      // accumulate the top-left th x tw of the output into the band,
+      // whose row 0 is scanline y0
+      for(int dy = 0; dy < th; dy++)
+      {
+        const float wy = _linear_ramp(dy, th, O, ty > 0, ty < ny - 1);
+        const float *o = tile_out + (size_t)dy * pw;
+        float *a = acc + ((size_t)dy * width + x0) * 3;
+        float *ws = wsum + (size_t)dy * width + x0;
+        for(int dx = 0; dx < tw; dx++)
+        {
+          const float wt = wy * _linear_ramp(dx, tw, O, tx > 0, tx < nx - 1);
+          a[dx * 3 + 0] += wt * o[dx];
+          a[dx * 3 + 1] += wt * o[dx + plane];
+          a[dx * 3 + 2] += wt * o[dx + 2 * plane];
+          ws[dx] += wt;
+        }
+      }
+
+      tile_count++;
+      if(control_job)
+        dt_control_job_set_progress(control_job, (double)tile_count / total_tiles);
+    }
+
+    // scanlines above the next tile row are complete. the tiles are
+    // blended in the model's encoding, as the reference does, and only
+    // then converted back: blending linear values would differ from it
+    // wherever neighbouring tiles disagree
+    const int done = (ty < ny - 1) ? ys[ty + 1] - y0 : th;
+    for(int dy = 0; dy < done; dy++)
+    {
+      const float *a = acc + (size_t)dy * width * 3;
+      const float *ws = wsum + (size_t)dy * width;
+      const float *orig = in_data + (size_t)(y0 + dy) * width * 4;
+      for(int x = 0; x < width; x++)
+      {
+        const float inv = 1.0f / ws[x];
+        const float model[3] = { a[x * 3 + 0] * inv, a[x * 3 + 1] * inv, a[x * 3 + 2] * inv };
+        _model_to_wp(ctx, model, orig + (size_t)x * 4, scan + (size_t)x * 3);
+      }
+      if(row_writer(scan, width, y0 + dy, writer_data) != 0)
+      {
+        res = 1;
+        goto cleanup;
+      }
+    }
+    // move the unfinished overlap rows to the top of the band
+    const int keep = th - done;
+    if(keep > 0)
+    {
+      memmove(acc, acc + (size_t)done * width * 3, (size_t)keep * width * 3 * sizeof(float));
+      memmove(wsum, wsum + (size_t)done * width, (size_t)keep * width * sizeof(float));
+    }
+    memset(acc + (size_t)MAX(keep, 0) * width * 3, 0,
+           (band_px - (size_t)MAX(keep, 0) * width) * 3 * sizeof(float));
+    memset(wsum + (size_t)MAX(keep, 0) * width, 0,
+           (band_px - (size_t)MAX(keep, 0) * width) * sizeof(float));
+  }
+
+cleanup:
+  g_free(xs);
+  g_free(ys);
+  g_free(tile_in);
+  g_free(tile_out);
+  g_free(acc);
+  g_free(wsum);
+  g_free(scan);
+  return res;
+}
+
 int dt_restore_process_tiled(dt_restore_context_t *ctx,
                              const float *in_data,
                              int width, int height,
@@ -546,7 +816,18 @@ int dt_restore_process_tiled(dt_restore_context_t *ctx,
              dark ? "enabled" : "disabled");
   }
 
-  const int O = dt_restore_get_overlap(scale);
+  if(ctx->tile_blend == DT_RESTORE_TILE_LINEAR)
+  {
+    if(scale != 1)
+    {
+      dt_print(DT_DEBUG_AI, "[restore_rgb] linear tile blending needs scale 1, got %d", scale);
+      return 1;
+    }
+    return _process_tiled_linear(ctx, in_data, width, height,
+                                 row_writer, writer_data, control_job);
+  }
+
+  const int O = ctx->overlap > 0 ? ctx->overlap : dt_restore_get_overlap(scale);
   const int S = scale;
   const int out_w = width * S;
   const int T = ctx->tile_size;

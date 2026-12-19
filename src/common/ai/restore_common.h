@@ -109,6 +109,17 @@ typedef enum
   DT_RESTORE_EDGE_MIRROR,
 } dt_restore_edge_pad_t;
 
+// how the RGB tiler combines overlapping tiles. CROP keeps the centre of
+// each tile and discards an overlap-wide margin on every side (tiles
+// mirror-padded past the image edge); LINEAR places tiles flush with the
+// image edge and blends the overlaps with linear ramps, as the reference
+// consumer of models exported with model_meta.json tiling does
+typedef enum
+{
+  DT_RESTORE_TILE_CROP = 0,
+  DT_RESTORE_TILE_LINEAR,
+} dt_restore_tile_blend_t;
+
 // dt_restore_sensor_class_t and _classify_sensor now live in restore.h
 // (part of the public API so callers picking a variant loader can use
 // it without pulling in restore_common.h's internal struct layouts)
@@ -142,6 +153,12 @@ struct dt_restore_context_t
   float                          target_mean;  // NAN = no exposure boost
   int scale;        // model upscale factor (1 for denoise, 2/4 for upscale)
   int tile_size;    // static input dim baked into the loaded ONNX
+  // RGB tiler policy from the optional attributes "overlap",
+  // "pad_multiple" and "tile_blend"; overlap 0 means the task default
+  // of dt_restore_get_overlap()
+  int overlap;
+  int pad_multiple; // model input H and W must be multiples of this
+  dt_restore_tile_blend_t tile_blend;
   // color management (RGB path): convert working profile → sRGB before
   // inference and back after. if has_profile is FALSE, fall back to
   // gamma-only conversion (treats working-profile numbers as if sRGB).

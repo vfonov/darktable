@@ -68,6 +68,7 @@ void dt_restore_env_destroy(dt_restore_env_t *env)
 #define TASK_DENOISE    "denoise"
 #define TASK_RAWDENOISE "rawdenoise"
 #define TASK_UPSCALE    "upscale"
+#define TASK_DEBLUR     "deblur"
 
 // --- manifest policy parsers ---
 //
@@ -350,6 +351,32 @@ static dt_restore_context_t *_load(dt_restore_env_t *env,
   ctx->tile_size           = tile_size;
   ctx->preserve_wide_gamut = TRUE;
 
+  // RGB tiler policy. models with dynamic input shape (LaKDNet) take
+  // any tile whose sides are a multiple of pad_multiple, so the tiler
+  // can place tiles flush with the image edge; missing keys keep the
+  // fixed-size crop tiling the denoise and upscale models need
+  ctx->overlap = MAX(0, dt_ai_model_attribute_int(info, "overlap", 0));
+  ctx->pad_multiple = MAX(1, dt_ai_model_attribute_int(info, "pad_multiple", 1));
+  {
+    char *blend = dt_ai_model_attribute_string(info, "tile_blend");
+    ctx->tile_blend = !g_strcmp0(blend, "linear")
+      ? DT_RESTORE_TILE_LINEAR : DT_RESTORE_TILE_CROP;
+    if(blend && ctx->tile_blend == DT_RESTORE_TILE_CROP && g_strcmp0(blend, "crop"))
+      dt_print(DT_DEBUG_AI, "[restore] unknown tile_blend '%s', using crop", blend);
+    g_free(blend);
+  }
+  if(ctx->tile_blend == DT_RESTORE_TILE_LINEAR
+     && (ctx->tile_size % ctx->pad_multiple || 2 * ctx->overlap >= ctx->tile_size))
+  {
+    dt_print(DT_DEBUG_AI,
+             "[restore] model %s: tile %d, overlap %d and pad_multiple %d"
+             " do not fit, refusing to load",
+             model_id, ctx->tile_size, ctx->overlap, ctx->pad_multiple);
+    dt_control_log(_("AI model %s: invalid tiling in manifest"), model_id);
+    dt_restore_unref(ctx);
+    return NULL;
+  }
+
   // resolve policy enums: per-variant defaults reproduce today's
   // RawNIND behavior exactly, so manifests that declare none of these
   // keys keep working unchanged. bayer path defaults to daylight WB
@@ -491,6 +518,17 @@ dt_restore_context_t *dt_restore_load_upscale_x4(dt_restore_env_t *env)
                DT_RESTORE_INPUT_KIND_UNKNOWN, 4);
 }
 
+dt_restore_context_t *dt_restore_load_deblur(dt_restore_env_t *env)
+{
+  return _load(env, TASK_DEBLUR, NULL, "model.onnx",
+               DT_RESTORE_INPUT_KIND_UNKNOWN, 1);
+}
+
+const char *dt_restore_get_model_id(const dt_restore_context_t *ctx)
+{
+  return ctx ? ctx->model_id : NULL;
+}
+
 dt_restore_context_t *dt_restore_ref(dt_restore_context_t *ctx)
 {
   if(ctx)
@@ -542,6 +580,11 @@ gboolean dt_restore_rawdenoise_available(dt_restore_env_t *env)
 gboolean dt_restore_upscale_available(dt_restore_env_t *env)
 {
   return _model_available(env, TASK_UPSCALE);
+}
+
+gboolean dt_restore_deblur_available(dt_restore_env_t *env)
+{
+  return _model_available(env, TASK_DEBLUR);
 }
 
 // --- public API ---

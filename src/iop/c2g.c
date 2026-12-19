@@ -25,6 +25,7 @@
  * luminance Y of the working profile (0) with the method's result (1). */
 
 #include "bauhaus/bauhaus.h"
+#include "common/gaussian.h"
 #include "common/imagebuf.h"
 #include "common/iop_profile.h"
 #include "common/math.h"
@@ -43,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-DT_MODULE_INTROSPECTION(2, dt_iop_c2g_params_t)
+DT_MODULE_INTROSPECTION(3, dt_iop_c2g_params_t)
 
 typedef enum dt_iop_c2g_method_t
 {
@@ -101,13 +102,19 @@ typedef struct dt_iop_c2g_params_t
   float stread_attachment;        // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 2.0 $DESCRIPTION: "attachment"
   int stread_steps;               // $MIN: 1 $MAX: 20 $DEFAULT: 4 $DESCRIPTION: "time steps"
   float stread_sigma;             // $MIN: 0.0 $MAX: 20.0 $DEFAULT: 0.0 $DESCRIPTION: "smoothing"
+  // version 3: STRESS and STRESS-AD
+  gboolean preserve_brightness;   // $DEFAULT: FALSE $DESCRIPTION: "preserve brightness"
+  float brightness_radius;        // $MIN: 1.0 $MAX: 3000.0 $DEFAULT: 150.0 $DESCRIPTION: "brightness radius"
 } dt_iop_c2g_params_t;
 
 typedef dt_iop_c2g_params_t dt_iop_c2g_data_t;
 
+// floor of the low-passed gray in the brightness ratio; matches data/kernels/c2g.cl
+#define C2G_BRIGHTNESS_EPS 1e-6f
+
 typedef struct dt_iop_c2g_global_data_t
 {
-  int kernel_global, kernel_encode, kernel_stress;
+  int kernel_global, kernel_encode, kernel_stress, kernel_bright_pairs, kernel_bright_out;
   int kernel_grad[C2G_K_COUNT]; // gradient method, see c2g_cl_gradient.h
   float *lut_cos, *lut_sin; // STRESS golden-angle tables (host copy)
 } dt_iop_c2g_global_data_t;
@@ -123,6 +130,7 @@ typedef enum dt_iop_c2g_estimate_state_t
 typedef struct dt_iop_c2g_gui_data_t
 {
   GtkWidget *method, *encoding;
+  GtkWidget *preserve_brightness, *brightness_radius;
   GtkWidget *box_envelope, *box_stress, *box_stread, *box_global, *box_gradient;
   GtkWidget *weights[3];
   GtkWidget *estimate;
@@ -185,7 +193,7 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  typedef struct dt_iop_c2g_params_v2_t
+  typedef struct dt_iop_c2g_params_v3_t
   {
     int method;
     float strength;
@@ -201,20 +209,30 @@ int legacy_params(dt_iop_module_t *self,
     float stread_attachment;
     int stread_steps;
     float stread_sigma;
-  } dt_iop_c2g_params_v2_t;
+    int preserve_brightness;
+    float brightness_radius;
+  } dt_iop_c2g_params_v3_t;
 
-  if(old_version == 1)
+  // version 1 is version 3 without the STRESS-AD and brightness fields,
+  // version 2 is version 3 without the brightness fields
+  if(old_version == 1 || old_version == 2)
   {
-    // version 1 is version 2 without the STRESS-AD fields
-    const size_t v1_size = offsetof(dt_iop_c2g_params_v2_t, stread_attachment);
-    dt_iop_c2g_params_v2_t *n = calloc(1, sizeof(dt_iop_c2g_params_v2_t));
-    memcpy(n, old_params, v1_size);
-    n->stread_attachment = 2.0f;
-    n->stread_steps = 4;
-    n->stread_sigma = 0.0f;
+    const size_t old_size = old_version == 1 ? offsetof(dt_iop_c2g_params_v3_t, stread_attachment)
+                                             : offsetof(dt_iop_c2g_params_v3_t, preserve_brightness);
+    dt_iop_c2g_params_v3_t *n = calloc(1, sizeof(dt_iop_c2g_params_v3_t));
+    if(!n) return 1;
+    memcpy(n, old_params, old_size);
+    if(old_version == 1)
+    {
+      n->stread_attachment = 2.0f;
+      n->stread_steps = 4;
+      n->stread_sigma = 0.0f;
+    }
+    n->preserve_brightness = FALSE;
+    n->brightness_radius = 150.0f;
     *new_params = n;
-    *new_params_size = sizeof(dt_iop_c2g_params_v2_t);
-    *new_version = 2;
+    *new_params_size = sizeof(dt_iop_c2g_params_v3_t);
+    *new_version = 3;
     return 0;
   }
   return 1;
@@ -238,12 +256,27 @@ static void _work_matrix(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, float 
     memcpy(m, c2g_srgb_to_xyz_d65, sizeof(float) * 9);
 }
 
+static inline gboolean _preserve_brightness(const dt_iop_c2g_data_t *d)
+{
+  return d->preserve_brightness && (d->method == C2G_STRESS || d->method == C2G_STRESS_AD);
+}
+
+/* sigma of the brightness low-pass in buffer pixels */
+static inline float _brightness_sigma(const dt_iop_c2g_data_t *d, const float scale)
+{
+  return MAX(d->brightness_radius * scale, 0.5f);
+}
+
 static int _stress_margin(const dt_iop_c2g_data_t *d, const float scale)
 {
   c2g_stress_params_t sp;
   c2g_stress_params_init(&sp);
   sp.radius = d->radius;
-  return c2g_stress_margin(&sp, scale);
+  // the brightness low-pass reads beyond the samples. The recursive
+  // gaussian has a longer tail than a true one: with 4 sigma, tiled and
+  // untiled exports differ by at most about 1e-3
+  const int extra = _preserve_brightness(d) ? (int)ceilf(4.0f * _brightness_sigma(d, scale)) : 0;
+  return c2g_stress_margin(&sp, scale) + extra;
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -337,6 +370,13 @@ void tiling_callback(dt_iop_module_t *self,
     tiling->factor = 7.5f;
     tiling->factor_cl = 7.0f;
   }
+  if(_preserve_brightness(d))
+  {
+    // CPU: Y and gray pairs plus the blur buffer (4 floats per pixel).
+    // OpenCL: full-size gray image 4, pairs 2, blur temporaries 4.
+    tiling->factor += 1.0f;
+    tiling->factor_cl += 2.5f;
+  }
 }
 
 static void _stread_params(const dt_iop_c2g_data_t *d, c2g_stread_params_t *tp)
@@ -362,6 +402,29 @@ static void _gradient_params(const dt_iop_c2g_data_t *d, const float m[3][3], c2
   gp->magnitude = d->grad_magnitude;
   gp->diffusion = d->grad_diffusion;
   gp->stride = 4;
+}
+
+/* the local white normalization of STRESS lifts dark areas: keep the local
+ * contrast of gray but take its low frequencies from Y, as a ratio so that
+ * the result keeps the sign of Y */
+static gboolean _apply_brightness(float *const gray, const float *const Y, const int w, const int h,
+                                  const float sigma)
+{
+  const size_t n = (size_t)w * h;
+  float *const lp = dt_alloc_align_float(2 * n);
+  if(!lp) return FALSE;
+  DT_OMP_FOR()
+  for(size_t k = 0; k < n; k++)
+  {
+    lp[2 * k + 0] = Y[k];
+    lp[2 * k + 1] = gray[k];
+  }
+  dt_gaussian_mean_blur(lp, w, h, 2, sigma);
+  DT_OMP_FOR()
+  for(size_t k = 0; k < n; k++)
+    gray[k] *= lp[2 * k + 0] / MAX(lp[2 * k + 1], C2G_BRIGHTNESS_EPS);
+  dt_free_align(lp);
+  return TRUE;
 }
 
 static void _estimate_on_preview(dt_iop_module_t *self,
@@ -477,6 +540,9 @@ void process(dt_iop_module_t *self,
              wi, hi, scale, gp.iterations, gp.residual);
   }
 
+  if(_preserve_brightness(d) && !_apply_brightness(gray, Y, wi, hi, _brightness_sigma(d, scale)))
+    dt_control_log(_("color to gray: out of memory"));
+
   // blend with Y, crop roi_out out of roi_in, keep alpha
   const float strength = d->strength;
   const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
@@ -544,6 +610,29 @@ static int _dtcl_run(void *c, const int kernel, const size_t gx, const size_t gy
   return dt_opencl_enqueue_kernel_2d(devid, k, sizes);
 }
 
+/* OpenCL form of _apply_brightness: dev_gray is the W x H method output
+ * (strength 1), dev_out gets the cropped and blended result */
+static cl_int _brightness_cl(const dt_iop_c2g_global_data_t *gd, const int devid, cl_mem dev_in,
+                             cl_mem dev_gray, cl_mem dev_out, const int W, const int H, const int wo,
+                             const int ho, const int dx, const int dy, const float sigma,
+                             const dt_aligned_pixel_t yrow_in, const float strength)
+{
+  // a local array: CLARG takes sizeof, and the parameter is a pointer
+  dt_aligned_pixel_t yrow = { yrow_in[0], yrow_in[1], yrow_in[2], 0.0f };
+  cl_mem dev_lp = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 2 * W * H);
+  if(!dev_lp) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  cl_int err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_bright_pairs, W, H, CLARG(dev_in),
+                                                CLARG(dev_gray), CLARG(dev_lp), CLARG(W), CLARG(H),
+                                                CLARG(yrow));
+  if(err == CL_SUCCESS) err = dt_gaussian_mean_blur_cl(devid, dev_lp, W, H, 2, sigma);
+  if(err == CL_SUCCESS)
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_bright_out, wo, ho, CLARG(dev_in), CLARG(dev_gray),
+                                           CLARG(dev_lp), CLARG(dev_out), CLARG(W), CLARG(wo), CLARG(ho),
+                                           CLARG(dx), CLARG(dy), CLARG(yrow), CLARG(strength));
+  dt_opencl_release_mem_object(dev_lp);
+  return err;
+}
+
 int process_cl(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece,
                cl_mem dev_in,
@@ -608,56 +697,71 @@ int process_cl(dt_iop_module_t *self,
     return err == -1 ? CL_MEM_OBJECT_ALLOCATION_FAILURE : err;
   }
 
+  // STRESS and STRESS-AD. With preserve brightness the method writes the
+  // whole W x H gray at strength 1 into dev_gray, _brightness_cl finishes.
+  const float scale = _buffer_scale(piece, roi_in);
+  const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
+  const gboolean bright = _preserve_brightness(d);
+  cl_mem dev_gray = bright ? dt_opencl_alloc_device(devid, W, H, sizeof(float) * 4) : NULL;
+  if(bright && !dev_gray) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  cl_mem dev_dst = bright ? dev_gray : dev_out;
+  const int mwo = bright ? W : wo, mho = bright ? H : ho;
+  const int mdx = bright ? 0 : dx, mdy = bright ? 0 : dy;
+  const float mstrength = bright ? 1.0f : strength;
+  cl_mem dev_enc = NULL, dev_cos = NULL, dev_sin = NULL;
+
   if(d->method == C2G_STRESS_AD)
   {
     c2g_stread_params_t tp;
     _stread_params(d, &tp);
     const _c2g_dtcl_t ctx = { devid, gd->kernel_grad };
     const c2g_cl_backend_t B = { (void *)&ctx, _dtcl_alloc, _dtcl_release, _dtcl_write, _dtcl_read, _dtcl_run };
-    const float scale = _buffer_scale(piece, roi_in);
-    const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
-    err = c2g_cl_stread(&B, dev_in, dev_out, W, H, wo, ho, dx, dy, scale, &tp, yrow, strength, NULL);
+    err = c2g_cl_stread(&B, dev_in, dev_dst, W, H, mwo, mho, mdx, mdy, scale, &tp, yrow, mstrength, NULL);
     dt_print(DT_DEBUG_PERF, "[c2g] STRESS-AD (OpenCL) %dx%d scale %.4f: %d PCG iterations, residual %.2e",
              W, H, scale, tp.iterations, tp.residual);
-    return err == -1 ? CL_MEM_OBJECT_ALLOCATION_FAILURE : err;
+    if(err == -1) err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+    goto finish;
   }
 
   // STRESS
-  cl_mem dev_enc = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 3 * W * H);
-  cl_mem dev_cos = dt_opencl_alloc_device_buffer(devid, sizeof(float) * C2G_STRESS_ANGLE_PRIME);
-  cl_mem dev_sin = dt_opencl_alloc_device_buffer(devid, sizeof(float) * C2G_STRESS_ANGLE_PRIME);
-  if(!dev_enc || !dev_cos || !dev_sin) goto cleanup;
+  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  dev_enc = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 3 * W * H);
+  dev_cos = dt_opencl_alloc_device_buffer(devid, sizeof(float) * C2G_STRESS_ANGLE_PRIME);
+  dev_sin = dt_opencl_alloc_device_buffer(devid, sizeof(float) * C2G_STRESS_ANGLE_PRIME);
+  if(!dev_enc || !dev_cos || !dev_sin) goto finish;
   err = dt_opencl_write_buffer_to_device(devid, gd->lut_cos, dev_cos, 0,
                                          sizeof(float) * C2G_STRESS_ANGLE_PRIME, TRUE);
-  if(err != CL_SUCCESS) goto cleanup;
+  if(err != CL_SUCCESS) goto finish;
   err = dt_opencl_write_buffer_to_device(devid, gd->lut_sin, dev_sin, 0,
                                          sizeof(float) * C2G_STRESS_ANGLE_PRIME, TRUE);
-  if(err != CL_SUCCESS) goto cleanup;
+  if(err != CL_SUCCESS) goto finish;
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_encode, W, H, CLARG(dev_in), CLARG(dev_enc),
                                          CLARG(W), CLARG(H), CLARG(enc));
-  if(err != CL_SUCCESS) goto cleanup;
+  if(err != CL_SUCCESS) goto finish;
   {
     c2g_stress_params_t sp;
     c2g_stress_params_init(&sp);
-    const float scale = _buffer_scale(piece, roi_in);
     const float x0 = roi_in->x / scale, y0 = roi_in->y / scale;
     const int ox = roi_in->x, oy = roi_in->y; // = lrintf(x0 * scale)
-    const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
     const float radius_px = d->radius * scale;
     const int samples = d->samples, iterations = d->iterations, enhance = d->enhance_shadows ? 1 : 0;
     const uint64_t seed = sp.seed;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_stress, wo, ho, CLARG(dev_in), CLARG(dev_enc),
-                                           CLARG(dev_out), CLARG(W), CLARG(H), CLARG(wo), CLARG(ho),
-                                           CLARG(dx), CLARG(dy), CLARG(ox), CLARG(oy), CLARG(x0), CLARG(y0),
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_stress, mwo, mho, CLARG(dev_in), CLARG(dev_enc),
+                                           CLARG(dev_dst), CLARG(W), CLARG(H), CLARG(mwo), CLARG(mho),
+                                           CLARG(mdx), CLARG(mdy), CLARG(ox), CLARG(oy), CLARG(x0), CLARG(y0),
                                            CLARG(scale), CLARG(radius_px), CLARG(samples), CLARG(iterations),
                                            CLARG(enhance), CLARG(enc), CLARG(seed), CLARG(dev_cos),
-                                           CLARG(dev_sin), CLARG(yrow), CLARG(strength));
+                                           CLARG(dev_sin), CLARG(yrow), CLARG(mstrength));
   }
 
-cleanup:
+finish:
   dt_opencl_release_mem_object(dev_enc);
   dt_opencl_release_mem_object(dev_cos);
   dt_opencl_release_mem_object(dev_sin);
+  if(bright && err == CL_SUCCESS)
+    err = _brightness_cl(gd, devid, dev_in, dev_gray, dev_out, W, H, wo, ho, dx, dy,
+                         _brightness_sigma(d, scale), yrow, strength);
+  dt_opencl_release_mem_object(dev_gray);
   return err;
 }
 #endif
@@ -670,6 +774,8 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_global = dt_opencl_create_kernel(program, "c2g_global");
   gd->kernel_encode = dt_opencl_create_kernel(program, "c2g_encode");
   gd->kernel_stress = dt_opencl_create_kernel(program, "c2g_stress");
+  gd->kernel_bright_pairs = dt_opencl_create_kernel(program, "c2g_bright_pairs");
+  gd->kernel_bright_out = dt_opencl_create_kernel(program, "c2g_bright_out");
   for(int k = 0; k < C2G_K_COUNT; k++)
     gd->kernel_grad[k] = dt_opencl_create_kernel(program, c2g_cl_kernel_names[k]);
   gd->lut_cos = dt_alloc_align_float(C2G_STRESS_ANGLE_PRIME);
@@ -683,6 +789,8 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_global);
   dt_opencl_free_kernel(gd->kernel_encode);
   dt_opencl_free_kernel(gd->kernel_stress);
+  dt_opencl_free_kernel(gd->kernel_bright_pairs);
+  dt_opencl_free_kernel(gd->kernel_bright_out);
   for(int k = 0; k < C2G_K_COUNT; k++) dt_opencl_free_kernel(gd->kernel_grad[k]);
   dt_free_align(gd->lut_cos);
   dt_free_align(gd->lut_sin);
@@ -752,6 +860,8 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     // the gradient method integrates L*: the RGB encoding does not apply
     gtk_widget_set_sensitive(g->encoding, p->method != C2G_GRADIENT);
   }
+  if(!w || w == g->preserve_brightness)
+    gtk_widget_set_visible(g->brightness_radius, p->preserve_brightness);
 }
 
 void gui_update(dt_iop_module_t *self)
@@ -793,6 +903,17 @@ void gui_init(dt_iop_module_t *self)
                                         "STRESS sampling radius, STRESS-AD diffusion length\n"
                                         "(total time radius²/2)"));
   dt_bauhaus_toggle_from_params(self, "enhance_shadows");
+  g->preserve_brightness = dt_bauhaus_toggle_from_params(self, "preserve_brightness");
+  gtk_widget_set_tooltip_text(g->preserve_brightness,
+                              _("keep the local contrast of the method but take the overall\n"
+                                "brightness from the luminance of the working profile"));
+  g->brightness_radius = dt_bauhaus_slider_from_params(self, "brightness_radius");
+  dt_bauhaus_slider_set_soft_range(g->brightness_radius, 10.0f, 1000.0f);
+  dt_bauhaus_slider_set_format(g->brightness_radius, " px");
+  gtk_widget_set_tooltip_text(g->brightness_radius,
+                              _("size of the areas whose mean brightness is kept,\n"
+                                "in full-resolution pixels: smaller values follow the\n"
+                                "luminance more closely and leave less local contrast"));
 
   // STRESS: sampling
   g->box_stress = self->widget = dt_gui_vbox();

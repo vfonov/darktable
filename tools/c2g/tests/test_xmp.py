@@ -60,17 +60,24 @@ class TestXmp(unittest.TestCase):
         self.assertIn('darktable:history_end="1"', doc)
 
     def test_version_1_layout(self):
-        self.assertEqual(xmp.MODVERSION, 2)
+        self.assertEqual(xmp.MODVERSION, 3)
         self.assertEqual(len(xmp.params(modversion=1)), 4 * xmp.V1_FIELDS)
         self.assertEqual(xmp.FIELDS[xmp.V1_FIELDS - 1][0], "grad_diffusion")
         self.assertEqual(xmp.params(modversion=1, method="gradient"), xmp.params(method="gradient")[:68])
         with self.assertRaises(KeyError):
             xmp.params(modversion=1, stread_steps=2)
 
+    def test_version_2_layout(self):
+        self.assertEqual(len(xmp.params(modversion=2)), 4 * xmp.V2_FIELDS)
+        self.assertEqual(xmp.FIELDS[xmp.V2_FIELDS - 1][0], "stread_sigma")
+        self.assertEqual(xmp.params(modversion=2, method="stread"), xmp.params(method="stread")[:4 * xmp.V2_FIELDS])
+        with self.assertRaises(KeyError):
+            xmp.params(modversion=2, preserve_brightness=1)
+
     def test_c_legacy_params_handles_version_1(self):
         with open(SRC) as f:
             text = f.read()
-        self.assertIn("DT_MODULE_INTROSPECTION(2, dt_iop_c2g_params_t)", text)
+        self.assertIn("DT_MODULE_INTROSPECTION(3, dt_iop_c2g_params_t)", text)
         self.assertRegex(text, r"int legacy_params\(")
         self.assertRegex(text, r"old_version == 1")
 

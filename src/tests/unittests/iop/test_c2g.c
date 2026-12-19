@@ -131,7 +131,7 @@ static void test_default_group(void **state)
 
 static void test_legacy_params_v1(void **state)
 {
-  // version 1 is version 2 without the three STRESS-AD fields
+  // version 1 is version 3 without the STRESS-AD and brightness fields
   dt_iop_c2g_params_t v1;
   memset(&v1, 0, sizeof(v1));
   v1.method = C2G_GRADIENT;
@@ -146,7 +146,7 @@ static void test_legacy_params_v1(void **state)
   int out_version = 0;
   assert_int_equal(legacy_params(NULL, &v1, 1, &out, &out_size,
                                  &out_version), 0);
-  assert_int_equal(out_version, 2);
+  assert_int_equal(out_version, 3);
   assert_int_equal(out_size, sizeof(dt_iop_c2g_params_t));
 
   const dt_iop_c2g_params_t *n = out;
@@ -154,11 +154,41 @@ static void test_legacy_params_v1(void **state)
   assert_float_equal(n->stread_attachment, 2.0f, 0.0f);
   assert_int_equal(n->stread_steps, 4);
   assert_float_equal(n->stread_sigma, 0.0f, 0.0f);
+  assert_int_equal(n->preserve_brightness, FALSE);
+  assert_float_equal(n->brightness_radius, 150.0f, 0.0f);
   free(out);
 
   // unknown versions are refused
-  assert_int_not_equal(legacy_params(NULL, &v1, 3, &out, &out_size,
+  assert_int_not_equal(legacy_params(NULL, &v1, 4, &out, &out_size,
                                      &out_version), 0);
+}
+
+static void test_legacy_params_v2(void **state)
+{
+  // version 2 is version 3 without the brightness fields
+  dt_iop_c2g_params_t v2;
+  memset(&v2, 0, sizeof(v2));
+  v2.method = C2G_STRESS_AD;
+  v2.strength = 0.5f;
+  v2.radius = 123.0f;
+  v2.stread_attachment = 7.0f;
+  v2.stread_steps = 9;
+  v2.stread_sigma = 1.5f;
+  const size_t v2_size = offsetof(dt_iop_c2g_params_t, preserve_brightness);
+
+  void *out = NULL;
+  int32_t out_size = 0;
+  int out_version = 0;
+  assert_int_equal(legacy_params(NULL, &v2, 2, &out, &out_size,
+                                 &out_version), 0);
+  assert_int_equal(out_version, 3);
+  assert_int_equal(out_size, sizeof(dt_iop_c2g_params_t));
+
+  const dt_iop_c2g_params_t *n = out;
+  assert_memory_equal(n, &v2, v2_size);
+  assert_int_equal(n->preserve_brightness, FALSE);
+  assert_float_equal(n->brightness_radius, 150.0f, 0.0f);
+  free(out);
 }
 
 static void test_uniform_stays_uniform(void **state)
@@ -371,6 +401,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_name),
     cmocka_unit_test(test_default_group),
     cmocka_unit_test(test_legacy_params_v1),
+    cmocka_unit_test(test_legacy_params_v2),
     cmocka_unit_test(test_uniform_stays_uniform),
     cmocka_unit_test(test_gray_ramp_stays_monotone),
     cmocka_unit_test(test_isoluminant_contrast),

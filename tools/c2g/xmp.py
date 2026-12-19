@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Write darktable XMP sidecars with a c2g history entry.
 
-dt_iop_c2g_params_t (src/iop/c2g.c, modversion 2) is packed: every field is
+dt_iop_c2g_params_t (src/iop/c2g.c, modversion 3) is packed: every field is
 4 bytes (int, float, enum, gboolean), no padding. The order below must follow
 the struct; tests/test_xmp.py checks the size against the C struct. Version 1
-is the first V1_FIELDS fields (no STRESS-AD); params(modversion=1) writes it.
+is the first V1_FIELDS fields (no STRESS-AD), version 2 the first V2_FIELDS
+(no preserve brightness); params(modversion=1 or 2) writes them.
 """
 import argparse
 import struct
 
-MODVERSION = 2
+MODVERSION = 3
 
 # (name, struct code, default)
 FIELDS = [
@@ -34,8 +35,12 @@ FIELDS = [
     ("stread_attachment", "f", 2.0),  # lambda T
     ("stread_steps", "i", 4),         # implicit time steps
     ("stread_sigma", "f", 0.0),       # tensor smoothing, full-res px
+    # version 3: STRESS and STRESS-AD
+    ("preserve_brightness", "i", 0),
+    ("brightness_radius", "f", 150.0),  # low-pass sigma, full-res px
 ]
 V1_FIELDS = 17
+V2_FIELDS = 20
 FMT = "<" + "".join(code for _, code, _ in FIELDS)
 SIZE = struct.calcsize(FMT)
 METHODS = {"stress": 0, "rtcpd": 1, "global": 1, "gcs": 2, "gradient": 3, "stread": 4}
@@ -57,7 +62,7 @@ def params(modversion=MODVERSION, **kw):
     unknown = set(kw) - names
     if unknown:
         raise KeyError(f"unknown c2g params: {sorted(unknown)}")
-    fields = FIELDS[:V1_FIELDS] if modversion == 1 else FIELDS
+    fields = FIELDS[:{1: V1_FIELDS, 2: V2_FIELDS}.get(modversion, len(FIELDS))]
     unknown = set(kw) - {n for n, _, _ in fields}
     if unknown:
         raise KeyError(f"c2g params not in version {modversion}: {sorted(unknown)}")

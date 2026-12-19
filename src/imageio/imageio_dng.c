@@ -32,6 +32,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <tiffio.h>
+#ifdef HAVE_IMATH
+#include "Imath/half.h"
+#endif
 
 #ifdef _WIN32
 #include <wchar.h>
@@ -515,6 +518,39 @@ int dt_imageio_dng_write_cfa_bayer(const char *filename,
   return res;
 }
 
+#ifdef HAVE_IMATH
+#define _float_to_half(f) imath_float_to_half(f)
+#else
+// binary16 from binary32, round to nearest even. f is in [0, 1] (clamped
+// by the caller): no sign, overflow, infinity or NaN to handle
+static inline uint16_t _float_to_half(const float f)
+{
+  union { float f; uint32_t u; } v = { .f = f };
+  const int e = (int)((v.u >> 23) & 0xff) - 127 + 15;
+  uint32_t m = v.u & 0x7fffff;
+  uint32_t h, rem, halfway;
+  if(e > 0)
+  {
+    h = ((uint32_t)e << 10) | (m >> 13);
+    rem = m & 0x1fff;
+    halfway = 0x1000;
+  }
+  else
+  {
+    // subnormal half: below 2^-25 everything rounds to 0
+    if(e < -10) return 0;
+    m |= 0x800000;
+    const int shift = 14 - e;
+    h = m >> shift;
+    rem = m & ((1u << shift) - 1);
+    halfway = 1u << (shift - 1);
+  }
+  // a carry out of the mantissa correctly bumps the exponent
+  if(rem > halfway || (rem == halfway && (h & 1))) h++;
+  return (uint16_t)h;
+}
+#endif
+
 int dt_imageio_dng_write_linear(const char *filename,
                                 const float *rgb,
                                 int width,
@@ -573,7 +609,11 @@ int dt_imageio_dng_write_linear(const char *filename,
     _register_extra_dng_fields(tif);
   }
 
-  // baseline TIFF tags, 3 samples per pixel (demosaicked)
+  // baseline TIFF tags, 3 samples per pixel (demosaicked), as half
+  // floats deflated with the floating-point predictor: about 0.6x the
+  // size of uncompressed uint16. rawspeed decodes deflate only as
+  // floating point (decodeData() in DngDecoder.cpp), so a deflated
+  // uint16 DNG would not load
   TIFFSetField(tif, TIFFTAG_SUBFILETYPE, 0);
   TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)width);
   TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)height);
@@ -581,21 +621,22 @@ int dt_imageio_dng_write_linear(const char *filename,
   TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)3);
   TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
   TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, 34892);  // LinearRaw
-  TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
-  TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
+  TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP);
+  TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+  TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_FLOATINGPOINT);
   TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
-  TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, 0));
+  // deflate needs strips longer than the default 8 KiB to compress well
+  TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, (uint32_t)MIN(height, 64));
   if(!canonical)
     _set_dng_shared_metadata(tif, img);
 
   // NO CFA tags: this is demosaicked data.
-  //     encode as normalized: BlackLevel=0, WhiteLevel=65535. the
-  //     pixel data is already un-WB'd camRGB in [0, 1] range (the
+  //     encode as normalized: BlackLevel=0, WhiteLevel=1. the pixel
+  //     data is already un-WB'd camRGB in [0, 1] range (the
   //     raw_restore_linear pipeline does matrix + un-boost + un-WB
   //     before handing off). the consumer applies WB via
-  //     AsShotNeutral, reads uint16 as [0, 65535] and normalizes to
-  //     [0, 1] via black/white
-  const uint32_t white_norm = 65535u;
+  //     AsShotNeutral and takes the floats as normalized
+  const uint32_t white_norm = 1u;
   const float black3[3] = { 0.0f, 0.0f, 0.0f };
   TIFFSetField(tif, TIFFTAG_BLACKLEVEL, 3, black3);
   TIFFSetField(tif, TIFFTAG_WHITELEVEL, 1, &white_norm);
@@ -613,11 +654,7 @@ int dt_imageio_dng_write_linear(const char *filename,
   TIFFSetField(tif, TIFFTAG_DEFAULTCROPORIGIN, default_crop_origin);
   TIFFSetField(tif, TIFFTAG_DEFAULTCROPSIZE, default_crop_size);
 
-  // scanline write: float [0, 1] normalized camRGB -> uint16
-  //     [0, 65535]. BlackLevel=0 and WhiteLevel=65535 let the
-  //     re-importer recover the [0, 1] range via the standard raw
-  //     normalization (val - black) / (white - black)
-  const float clip_hi = 65535.0f;
+  // scanline write: float [0, 1] normalized camRGB -> half
   uint16_t *scan = g_try_malloc((size_t)width * 3 * sizeof(uint16_t));
   int res = 0;
   if(!scan)
@@ -629,16 +666,8 @@ int dt_imageio_dng_write_linear(const char *filename,
   for(int y = 0; y < height && res == 0; y++)
   {
     const float *row = rgb + (size_t)y * width * 3;
-    for(int x = 0; x < width; x++)
-    {
-      for(int c = 0; c < 3; c++)
-      {
-        float adc = row[x * 3 + c] * 65535.0f;
-        if(adc < 0.0f) adc = 0.0f;
-        if(adc > clip_hi) adc = clip_hi;
-        scan[x * 3 + c] = (uint16_t)(adc + 0.5f);
-      }
-    }
+    for(int x = 0; x < 3 * width; x++)
+      scan[x] = _float_to_half(CLIP(row[x]));
     if(TIFFWriteScanline(tif, scan, y, 0) < 0) res = 1;
   }
   g_free(scan);

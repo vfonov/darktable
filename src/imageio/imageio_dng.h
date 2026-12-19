@@ -21,10 +21,11 @@
 // Three entry points for three different DNG flavors:
 //   - dt_imageio_dng_write_float      32-bit float CFA (HDR merge)
 //   - dt_imageio_dng_write_cfa_bayer  16-bit uint Bayer CFA (raw round-trip)
-//   - dt_imageio_dng_write_linear     16-bit uint LinearRaw 3ch (demosaicked)
+//   - dt_imageio_dng_write_linear     16-bit float LinearRaw 3ch (demosaicked),
+//                                     deflate compressed
 //
 // The float writer is hand-rolled byte assembly into a small TIFF
-// header buffer; the two uint16 writers use libtiff.
+// header buffer; the other two use libtiff.
 
 #pragma once
 
@@ -116,11 +117,9 @@ int dt_imageio_dng_write_cfa_bayer(const char *filename,
 // so darktable re-imports it as a raw-origin image and skips its own
 // demosaic stage.
 //
-// Pixel data is interpreted as float-normalized camRGB in [0, ~1+]
-// (1.0 = source sensor white point after black subtract). The writer
-// scales that to uint16 using black = img->raw_black_level,
-// white = img->raw_white_point, so the encoding matches what the
-// corresponding raw CFA data would be in ADC units.
+// Pixel data is interpreted as float-normalized camRGB (1.0 = source
+// sensor white point after black subtract). The writer clamps it to
+// [0, 1] and stores it as half floats with BlackLevel 0 and WhiteLevel 1.
 //
 // @param filename output path (UTF-8)
 // @param rgb      interleaved 3ch float RGB, width*height*3 samples

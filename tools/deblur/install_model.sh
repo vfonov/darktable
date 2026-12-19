@@ -40,15 +40,15 @@
 #
 # environment:
 #   LAKDNET_MODELS  export directories, separated by ':', searched in
-#                   order for each checkpoint (default models/lakdnet and
-#                   LaKDNet/models/lakdnet, relative to the top of the
-#                   darktable source tree, two levels above this script)
+#                   order for each checkpoint (default models/lakdnet,
+#                   relative to the top of the darktable source tree, two
+#                   levels above this script)
 
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-LAKDNET_MODELS=${LAKDNET_MODELS:-$ROOT/models/lakdnet:$ROOT/LaKDNet/models/lakdnet}
+LAKDNET_MODELS=${LAKDNET_MODELS:-$ROOT/models/lakdnet}
 COPY=0
 ACTIVE=0
 MODELS_ONLY=

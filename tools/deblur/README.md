@@ -5,11 +5,10 @@ Single-image defocus or motion deblurring with the LaKDNet ONNX exports
 
 - **deblur module** (darkroom, group "correct"/"effects"): runs the model on
   the module input once, keeps the result, and blends it with strength,
-  darktable's blending and drawn, parametric or raster masks, for example the
-  depth-range mask of the depthfocus module.
+  darktable's blending and drawn or parametric masks.
 - **deblur tab of neural restore** (lighttable): batch processing of the
-  selected images into new TIFFs (`<name>_deblur.tif`), like the denoise and
-  upscale tabs.
+  selected images into new files (`<name>_deblur.dng` for raws,
+  `<name>_deblur.tif` otherwise), like the denoise and upscale tabs.
 
 Both run the AI task `deblur` through the same code (`src/common/ai/restore*.c`);
 the model is chosen in the neural restore deblur tab or in preferences > AI.
@@ -57,7 +56,7 @@ of real shaken and steady shots). They take sRGB-encoded input like the
 defocus models and use the same tiling (1024/128), so they run through
 the same task, module and tab; pick one as the deblur model. Their fp16
 files keep the LayerNorm layers in fp32: a plain fp16 conversion
-overflows there for these checkpoints (export HANDOFF.md, motion section).
+overflows there for these checkpoints (`models/lakdnet/export/HANDOFF.md`, motion section).
 The RealBlur-R checkpoints (`train_on_realr_*`) are not installable: they
 expect linear raw-developed input (image means 0.02 to 0.08), and the
 deblur task always converts its input to the sRGB encoding.
@@ -67,9 +66,8 @@ three test images it sharpens edges as much as lfdpdd-s but adds little
 texture to flat areas (high-pass energy 1.1 to 1.2x the original, against
 3 to 3.6x for lfdpdd-s, which lays a fine checker pattern over walls). It
 takes about 1.6x as long. The script reads the ONNX files from `models/lakdnet`
-and then `LaKDNet/models/lakdnet` at the top of the source tree (the
-motion exports are only in the latter; `LAKDNET_MODELS` overrides, with
-several directories separated by `:`), writes
+at the top of the source tree (`LAKDNET_MODELS` overrides, with several
+directories separated by `:`), writes
 `CONFIGDIR/models/<model id>/config.json` from each checkpoint's
 `model_meta.json` (task `deblur`, licence, source and commit, checkpoint,
 weights URL, tiling) and sets in `CONFIGDIR/darktablerc`: the models path,
@@ -90,8 +88,7 @@ other tasks, which keep their behaviour when they are absent.
 
 ## Copy to another machine
 
-With the source tree (and its `models/lakdnet` or
-`LaKDNet/models/lakdnet` export) on that
+With the source tree (and its `models/lakdnet` export) on that
 machine, run there:
 
 ```bash
@@ -116,8 +113,8 @@ recomputed; exports keep using the stored result.
 
 **Darkroom module "deblur".** Press **deblur**: the module renders its input
 for the whole image at full resolution and runs the model (a background job
-with progress bar and cancel). It sits right after demosaic (iop order
-8.5) and is a fence: the model sees the white-balanced linear camera RGB of
+with progress bar and cancel). It sits right after demosaic and the hidden
+demosaicscale (iop order 8.7) and is a fence: the model sees the white-balanced linear camera RGB of
 a raw, or the file's pixels of other images, before any denoising,
 sharpening or blur, converted to the sRGB encoding (see [How it
 works](#how-it-works)). The status line gives model and time, and "out of
@@ -132,18 +129,13 @@ date" when anything before the module has changed since (press
   135 MB for a 26 to 33 MP image.
 
 **strength** blends from the module input (0 %) to the model result
-(100 %). The usual blending applies on top. To deblur only a depth range:
-
-1. depthfocus: mask = "depth range", near/far/feather in metres; opacity
-   0 % in its blending so that the image is not refocused, and a
-   **parametric mask** in its blending (any, it is fully transparent at
-   0 %). See [workarounds](#workarounds) for why.
-2. deblur: blending > raster mask > "depthfocus: depth range" (invert for
-   everything outside the range).
-
-depthfocus at 0 % opacity does not make the deblur result out of date: a
-module blended "normal" at 0 % opacity passes its input through and is left
-out of the input hash.
+(100 %). The usual blending applies on top, with drawn and parametric
+masks. Raster masks of other modules are not available: every module that
+writes one comes later in the pipe, and `dt_dev_get_raster_mask()`
+(`src/develop/pixelpipe_hb.c`) ignores a mask from a later module. That
+includes the depth-range mask of depthfocus (order 24.2), so deblur
+cannot be limited to a depth range; depthfocus cannot be moved in front
+of it, since deblur is a fence.
 
 Export uses the stored result, out of date or not, as the darkroom shows it.
 Without one the module leaves the image unchanged and logs a warning,
@@ -182,24 +174,27 @@ its wavelet detail recovery instead, which would bring the blur back).
 All scripts resolve paths relative to `tools/deblur/` and write to
 `tools/deblur/work/` (ignored by git). They need the configdir
 `work/dt-config` with the models installed (`install_model.sh
-tools/deblur/work/dt-config lfdpdd-s dpdd-l`) and, for the depth mask, the
-UniDepth model of depthfocus (`tools/depthfocus/install_model.sh
---configdir tools/deblur/work/dt-config unidepth-l`). Python: numpy,
+tools/deblur/work/dt-config lfdpdd-s dpdd-l`). Python: numpy,
 Pillow, tifffile, opencv; `compare_infer.py` also onnxruntime and the
 export's `infer_onnx.py` (`LAKDNET_SCRIPTS`).
 
 | what | command |
 |---|---|
 | task code vs `infer_onnx.py` | `tools/deblur/build_test_deblur_task.sh`, then `compare_infer.py IMAGE --crop X Y W H [--tile 512 --overlap 64]` |
-| comparison sheets | `run_sheets.py all` (images: `DEBLUR_TEST_IMAGES`, default `test-images` next to the source tree; crops and depth ranges: `crops.json`) |
+| comparison sheets | `run_sheets.py all` (images: `DEBLUR_TEST_IMAGES`, default `test-images` next to the source tree; crops: `crops.json`) |
 | tile seams | `seam_check.py IMAGE --crop X Y 2048 1536 --out DIR` |
 | darkroom vs export | `darkroom_check.py RAW RESULT.deblur.tif` (Xvfb, xdotool, ImageMagick) |
 | CPU time and memory | `maxrss.py darktable-cli RAW on.xmp out.jpg --core --configdir C --conf plugins/darkroom/deblur/compute_on_export=TRUE --conf plugins/ai/provider=CPU -d perf -d ai` |
-| XMP for tests | `make_xmp.py OUT.xmp [--strength S] [--depth-mask NEAR FAR FEATHER [--invert]] [--off]` |
+| XMP for tests | `make_xmp.py OUT.xmp [--strength S] [--off]` |
 
 The sheets are in `work/sheets/index.html`.
 
 ## Numbers
+
+The darkroom, time and sheet results below were measured while the module
+still sat after the tone mapper (order 46.8); the agreement and seam
+numbers test the task code, which did not change with the move. The
+motion rows are from the current position.
 
 Machine: 16 threads, 31 GB RAM, RTX 3090. darktable's bundled ONNX Runtime
 1.24.4 has the CPU provider only; GPU numbers use the ONNX Runtime 1.32 of
@@ -276,15 +271,6 @@ it. The two that differ are unstable on both builds: 0168 passes when run
 again, and 0103 flips between two outputs from run to run with either
 binary.
 
-**Depth mask** (DSC00057, people at about 9 m, range 7.5 to 11 m, feather
-0.5, lfdpdd-s; mean |difference| /255 of full-size JPEGs):
-
-| region (depth) | deblur 100 % vs off | masked vs off | masked vs deblur 100 % |
-|---|---|---|---|
-| 8 to 10.5 m (inside) | 2.85 | 2.85 | 0.22 |
-| above 12 m (outside) | 3.03 | 0.00 | 3.03 |
-| below 6.5 m (outside) | 3.23 | 0.00 | 3.23 |
-
 **Time and memory.**
 
 CUDA (RTX 3090, ORT 1.32), whole image, from the result files:
@@ -311,19 +297,11 @@ free memory for a 26 MP image on the CPU.
 **Comparison sheets** (`work/sheets/index.html`): DSC00057 (Sony, 50 mm
 f/2, people at 9 m), DSCF5282 (Fuji, 27 mm f/4.5, sunset with a defocused
 railing and chair in front), DSCF5411 (Fuji, 27 mm f/2.8, people at 6.5 m,
-shelves and wall behind); original, 50 %, 100 % and 100 % with the depth
-mask for lfdpdd-s and dpdd-l, four crops each.
+shelves and wall behind); original, 50 % and 100 % for lfdpdd-s and
+dpdd-l, four crops each.
 
 ## Workarounds
 
-- **depthfocus raster mask needs a parametric mask.** depthfocus does not
-  set `IOP_FLAGS_WRITE_RASTER` (`src/iop/depthfocus.c`, `flags()`). With its
-  blending "uniformly", `dt_dev_get_raster_mask()`
-  (`src/develop/pixelpipe_hb.c`) treats it as not writing raster masks and
-  the consumer gets an empty mask: deblur then changes nothing. Any drawn
-  or parametric mask in depthfocus's blending avoids it (`make_xmp.py`
-  enables an all-pass parametric one). A one-line fix in depthfocus is
-  pending a decision.
 - Build-tree binaries need `DT_ORT_LIBRARY` (above); NVIDIA OpenCL crashes in
   the test container, so the tests run with `--disable-opencl`.
 
@@ -382,7 +360,7 @@ published.
 | `src/common/ai/restore.c`, `restore.h` | task `deblur`; optional `overlap`, `pad_multiple`, `tile_blend` from config.json |
 | `src/common/ai/restore_rgb.c` | linear-ramp tiling in the model's encoding (`tile_blend: linear`); the crop tiling of the other tasks is unchanged |
 | `src/iop/deblur.c`, `src/iop/CMakeLists.txt` | the module (built with `USE_AI`) |
-| `src/common/iop_order.c` | deblur at 8.5, right after demosaic, in all module orders |
+| `src/common/iop_order.c` | deblur at 8.7, right after demosaic and demosaicscale, in all module orders |
 | `src/libs/neural_restore.c` | the deblur tab |
 | `src/common/ai/restore_raw_linear.c`, `.h` | `dt_restore_source_rec2020()`: the unprocessed image in linear Rec2020, for the tab |
 | `src/imageio/imageio_dng.c`, `.h` | LinearRaw DNGs as deflated half floats (also used by raw denoise) |

@@ -13,14 +13,14 @@
 #
 # MODEL: as for install_model.sh (dpdd-l recommended, lfdpdd-s, ...).
 # LAKDNET_MODELS overrides where the ONNX export is read from (default
-# models/lakdnet, then LaKDNet/models/lakdnet at the top of the source
-# tree; several directories separated by ':').
+# models/lakdnet at the top of the source tree; several directories
+# separated by ':').
 
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-export LAKDNET_MODELS=${LAKDNET_MODELS:-$ROOT/models/lakdnet:$ROOT/LaKDNet/models/lakdnet}
+export LAKDNET_MODELS=${LAKDNET_MODELS:-$ROOT/models/lakdnet}
 DIR=${XDG_DATA_HOME:-$HOME/.local/share}/darktable/models
 models=()
 while [ $# -gt 0 ]; do

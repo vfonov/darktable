@@ -188,6 +188,38 @@ c2g_stress(read_only image2d_t in, global const float *encbuf, write_only image2
   write_imagef(out, (int2)(io, jo), c2g_out(px, g, yrow, strength));
 }
 
+/* preserve brightness: (Y, gray) pairs for the low-pass; gray is in .x of
+ * the full-size method output */
+kernel void
+c2g_bright_pairs(read_only image2d_t in, read_only image2d_t gray, global float *lp, const int width,
+                 const int height, const float4 yrow)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+  if(x >= width || y >= height) return;
+  const float4 px = read_imagef(in, sampleri, (int2)(x, y));
+  const size_t k = 2 * ((size_t)y * width + x);
+  lp[k + 0] = yrow.x * px.x + yrow.y * px.y + yrow.z * px.z;
+  lp[k + 1] = read_imagef(gray, sampleri, (int2)(x, y)).x;
+}
+
+/* gray * lowpass(Y) / lowpass(gray), blended with the luminance, cropped;
+ * the floor matches C2G_BRIGHTNESS_EPS in src/iop/c2g.c */
+kernel void
+c2g_bright_out(read_only image2d_t in, read_only image2d_t gray, global const float *lp,
+               write_only image2d_t out, const int w, const int wo, const int ho, const int dx, const int dy,
+               const float4 yrow, const float strength)
+{
+  const int io = get_global_id(0);
+  const int jo = get_global_id(1);
+  if(io >= wo || jo >= ho) return;
+  const int i = io + dx, j = jo + dy;
+  const size_t k = 2 * ((size_t)j * w + i);
+  const float4 px = read_imagef(in, sampleri, (int2)(i, j));
+  const float g = read_imagef(gray, sampleri, (int2)(i, j)).x * lp[k + 0] / fmax(lp[k + 1], 1e-6f);
+  write_imagef(out, (int2)(io, jo), c2g_out(px, g, yrow, strength));
+}
+
 /* ------------------------------------------------------------------------ */
 /* Gradient method (Farup 2018): fields, implicit steps solved by PCG with   */
 /* an aggregation multigrid preconditioner. Each kernel is the OpenCL form   */

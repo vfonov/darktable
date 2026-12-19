@@ -24,6 +24,7 @@
 #include "common/image_cache.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/iop_order.h"
+#include "common/iop_profile.h"
 #include "common/math.h"
 #include "common/matrices.h"
 #include "common/mipmap_cache.h"
@@ -242,11 +243,14 @@ static gboolean _build_cam_matrices(const dt_restore_context_t *ctx,
 // demosaic, nothing after, no temperature (so output is raw-native
 // camRGB without WB applied). output is a newly-allocated 4ch float
 // RGBA buffer at the pipeline's processed_{width,height}; caller frees
-// with dt_free_align(). returns 0 on success
+// with dt_free_align(). to_rec2020 converts it from colorin's input
+// profile to linear Rec2020 (for images that are not raws: the decoded
+// file pixels). returns 0 on success
 static int _run_demosaic_pipe(const dt_imgid_t imgid,
                               float **out_buf,
                               int *out_w,
-                              int *out_h)
+                              int *out_h,
+                              const gboolean to_rec2020)
 {
   dt_develop_t dev;
   dt_dev_init(&dev, FALSE);
@@ -344,6 +348,26 @@ static int _run_demosaic_pipe(const dt_imgid_t imgid,
 
   memcpy(copy, pipe.backbuf, (size_t)bw * bh * 4 * sizeof(float));
 
+  if(to_rec2020)
+  {
+    // the profiles live in dev: convert before it is cleaned up
+    const dt_iop_order_iccprofile_info_t *in_prof
+      = dt_ioppr_get_pipe_input_profile_info(&pipe);
+    const dt_iop_order_iccprofile_info_t *rec2020
+      = dt_ioppr_add_profile_info_to_list(&dev, DT_COLORSPACE_LIN_REC2020, "",
+                                          DT_INTENT_PERCEPTUAL);
+    if(!in_prof || !rec2020)
+    {
+      dt_free_align(copy);
+      dt_dev_pixelpipe_cleanup(&pipe);
+      dt_mipmap_cache_release(&mbuf);
+      dt_dev_cleanup(&dev);
+      return 1;
+    }
+    dt_ioppr_transform_image_colorspace_rgb(copy, copy, bw, bh, in_prof, rec2020,
+                                            "restore source");
+  }
+
   *out_buf = copy;
   *out_w = bw;
   *out_h = bh;
@@ -372,7 +396,7 @@ int dt_restore_raw_linear(dt_restore_context_t *ctx,
   // --- 1. produce demosaicked 4ch RGBA via minimal pipeline ---
   float *rgba = NULL;
   int w = 0, h = 0;
-  if(_run_demosaic_pipe(imgid, &rgba, &w, &h)) return 1;
+  if(_run_demosaic_pipe(imgid, &rgba, &w, &h, FALSE)) return 1;
 
   // snapshot image metadata for WB derivation (plain data members;
   // don't touch heap pointers like profile/dng_gain_maps)
@@ -850,6 +874,92 @@ int dt_restore_raw_linear(dt_restore_context_t *ctx,
   return 0;
 }
 
+int dt_restore_source_rec2020(const dt_imgid_t imgid,
+                              float **out_rgba,
+                              int *out_w,
+                              int *out_h,
+                              float cam_from_rec2020[9])
+{
+  if(!out_rgba || !out_w || !out_h) return 1;
+  *out_rgba = NULL;
+
+  const dt_image_t *cached = dt_image_cache_get(imgid, 'r');
+  if(!cached) return 1;
+  dt_image_t img_meta = *cached;
+  dt_image_cache_read_release(cached);
+  const gboolean raw = dt_image_is_raw(&img_meta);
+
+  float *rgba = NULL;
+  int w = 0, h = 0;
+  if(_run_demosaic_pipe(imgid, &rgba, &w, &h, !raw)) return 1;
+
+  if(raw)
+  {
+    // the pipe loaded the raw: the metadata now has the color matrix and
+    // white balance (see _process_raw_denoise_one in neural_restore.c)
+    const dt_image_t *loaded = dt_image_cache_get(imgid, 'r');
+    if(!loaded)
+    {
+      dt_free_align(rgba);
+      return 1;
+    }
+    img_meta = *loaded;
+    dt_image_cache_read_release(loaded);
+    // as-shot white balance, then camRGB -> lin_rec2020 with the camera
+    // matrix normalized so that white maps to white (each row of
+    // cam_from_rec2020 sums to 1, as dcraw's rgb_cam): white-balanced
+    // camera RGB is neutral where the scene is
+    float wb_norm[3];
+    _resolve_linear_wb(NULL, &img_meta, wb_norm);
+    float N[9], rec2020_from_cam[9];
+    gboolean ok = FALSE;
+    {
+      float cam_from_xyz[9];
+      for(int k = 0; k < 3; k++)
+        for(int i = 0; i < 3; i++) cam_from_xyz[k * 3 + i] = img_meta.adobe_XYZ_to_CAM[k][i];
+      mat3mul(N, cam_from_xyz, rec2020_to_xyz_d65);
+      ok = TRUE;
+      for(int k = 0; k < 3 && ok; k++)
+      {
+        const float sum = N[k * 3 + 0] + N[k * 3 + 1] + N[k * 3 + 2];
+        if(!(fabsf(sum) > 1e-6f)) ok = FALSE;
+        else
+          for(int i = 0; i < 3; i++) N[k * 3 + i] /= sum;
+      }
+      ok = ok && mat3inv(rec2020_from_cam, N) == 0;
+    }
+    if(!ok)
+      for(int i = 0; i < 9; i++) N[i] = rec2020_from_cam[i] = (i % 4 == 0) ? 1.0f : 0.0f;
+    float M[9];
+    for(int k = 0; k < 3; k++)
+      for(int i = 0; i < 3; i++)
+        M[k * 3 + i] = rec2020_from_cam[k * 3 + i] * wb_norm[i];
+    if(cam_from_rec2020) _linear_build_M_boosted(N, 1.0f, wb_norm, cam_from_rec2020);
+    dt_print(DT_DEBUG_AI, "[restore_source] wb %f %f %f, matrix %s",
+             wb_norm[0], wb_norm[1], wb_norm[2], ok ? "from adobe_XYZ_to_CAM" : "identity (none)");
+
+    const size_t npix = (size_t)w * h;
+    DT_OMP_FOR()
+    for(size_t i = 0; i < npix; i++)
+    {
+      float *p = rgba + 4 * i;
+      const float cam[3] = { p[0], p[1], p[2] };
+      float out[3];
+      mat3mulv(out, M, cam);
+      p[0] = out[0];
+      p[1] = out[1];
+      p[2] = out[2];
+    }
+  }
+
+  dt_print(DT_DEBUG_AI, "[restore_source] image %d (%s): %dx%d", imgid, raw ? "raw" : "not raw", w, h);
+
+  *out_rgba = rgba;
+  *out_w = w;
+  *out_h = h;
+  return 0;
+}
+
 // preview prep: demosaic-once per image
 //
 // dt_restore_raw_linear_prepare runs the full per-image demosaic +
@@ -869,7 +979,7 @@ int dt_restore_raw_linear_prepare(const dt_restore_context_t *ctx,
   //    demosaic; no temperature, no post-demosaic modules)
   float *rgba = NULL;
   int w = 0, h = 0;
-  if(_run_demosaic_pipe(imgid, &rgba, &w, &h)) return 1;
+  if(_run_demosaic_pipe(imgid, &rgba, &w, &h, FALSE)) return 1;
 
   // 2. snapshot image metadata for WB + matrix derivation
   const dt_image_t *cached = dt_image_cache_get(imgid, 'r');

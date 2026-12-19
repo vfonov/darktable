@@ -104,6 +104,30 @@ int dt_restore_raw_linear_prepare(const dt_restore_context_t *ctx,
                                   int *out_w,
                                   int *out_h);
 
+// @brief The image before any processing, in linear Rec2020.
+//
+// A raw runs through rawprepare + highlights + demosaic, as the input of
+// dt_restore_raw_linear, gets the as-shot white balance and goes to
+// lin_rec2020 through the camera matrix normalized to map white to white;
+// other images are the decoded file pixels, converted from colorin's
+// input profile. Used by the deblur task, which must see the image before any
+// denoising, sharpening or blur.
+//
+// @param imgid            image id
+// @param out_rgba         caller-frees with dt_free_align. 4ch
+//                         interleaved, out_w * out_h pixels
+// @param out_w            out: width
+// @param out_h            out: height
+// @param cam_from_rec2020 out, raws only (may be NULL): the matrix from
+//                         lin_rec2020 back to the camera RGB without white
+//                         balance that dt_imageio_dng_write_linear expects
+// @return 0 on success
+int dt_restore_source_rec2020(const dt_imgid_t imgid,
+                              float **out_rgba,
+                              int *out_w,
+                              int *out_h,
+                              float cam_from_rec2020[9]);
+
 // @brief Linear preview through darktable's real pixelpipe — "preview =
 //        batch" for X-Trans / non-Bayer sensors.
 //

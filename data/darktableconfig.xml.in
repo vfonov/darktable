@@ -4224,6 +4224,13 @@
     <longdescription>where upscale writes its result, as a path pattern with no extension: upscale always writes TIFF, and every scale shares this one. darktable variables are expanded, and whatever follows the source name becomes the suffix. each task keeps its own pattern</longdescription>
   </dtconfig>
   <dtconfig>
+    <name>plugins/lighttable/neural_restore/output_pattern/deblur</name>
+    <type>string</type>
+    <default>$(FILE_FOLDER)/$(FILE.NAME)_deblur</default>
+    <shortdescription>output path for neural restore deblur</shortdescription>
+    <longdescription>where deblur writes its result, as a path pattern with no extension: deblur writes DNG for raws and TIFF for other images. darktable variables are expanded, and whatever follows the source name becomes the suffix. each task keeps its own pattern</longdescription>
+  </dtconfig>
+  <dtconfig>
     <name>plugins/lighttable/neural_restore/mark_output</name>
     <type>bool</type>
     <default>true</default>

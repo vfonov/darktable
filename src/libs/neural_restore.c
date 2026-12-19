@@ -29,6 +29,12 @@
 //     processed/exported image. output is a TIFF.
 //   - upscale: run an ONNX super-resolution model (e.g. BSRGAN) at
 //     2x or 4x. output is a TIFF.
+//   - deblur: run an ONNX defocus deblurring model (LaKDNet) on the
+//     image before any processing (a raw demosaiced with the as-shot
+//     white balance), strength as a plain blend. output is a LinearRaw
+//     DNG for raws, as raw denoise, and a TIFF otherwise. the deblur iop
+//     (src/iop/deblur.c) runs the same task in the pipe, right after
+//     demosaic.
 //
 // the module lives in the right panel (DT_UI_CONTAINER_PANEL_RIGHT_CENTER)
 // and is available in both lighttable and darkroom views. it is only built
@@ -99,6 +105,9 @@
 //        pipe (rawprepare + highlights + demosaic only), run
 //        dt_restore_raw_linear(), write a LinearRaw DNG via
 //        dt_imageio_dng_write_linear().
+//      - deblur: dt_restore_source_rec2020() (no user processing),
+//        tiled inference, then a LinearRaw DNG for raws or a TIFF via
+//        _ai_write_image().
 //      - denoise / upscale (RGB): export via the darktable pipeline
 //        with a custom format module that intercepts the pixel
 //        buffer in _ai_write_image(). when strength < 100 (so the
@@ -191,6 +200,7 @@
 #include "common/ai/restore_rgb.h"
 #include "common/ai/restore_raw_bayer.h"
 #include "common/ai/restore_raw_linear.h"
+#include "common/ai_models.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "bauhaus/bauhaus.h"
@@ -232,6 +242,7 @@ DT_MODULE(1)
 
 #define CONF_STRENGTH "plugins/lighttable/neural_restore/strength"
 #define CONF_RAW_STRENGTH "plugins/lighttable/neural_restore/raw_strength"
+#define CONF_DEBLUR_STRENGTH "plugins/lighttable/neural_restore/deblur_strength"
 #define CONF_ACTIVE_PAGE "plugins/lighttable/neural_restore/active_page"
 #define CONF_BIT_DEPTH "plugins/lighttable/neural_restore/bit_depth"
 #define CONF_COMPRESSION "plugins/lighttable/neural_restore/compression"
@@ -242,6 +253,7 @@ DT_MODULE(1)
   "plugins/lighttable/neural_restore/output_pattern/raw_denoise"
 #define CONF_PATTERN_DENOISE "plugins/lighttable/neural_restore/output_pattern/denoise"
 #define CONF_PATTERN_UPSCALE "plugins/lighttable/neural_restore/output_pattern/upscale"
+#define CONF_PATTERN_DEBLUR "plugins/lighttable/neural_restore/output_pattern/deblur"
 #define CONF_ICC_TYPE "plugins/lighttable/neural_restore/icc_type"
 #define CONF_ICC_FILE "plugins/lighttable/neural_restore/icc_filename"
 #define CONF_PRESERVE_WIDE_GAMUT "plugins/lighttable/neural_restore/preserve_wide_gamut"
@@ -256,6 +268,7 @@ typedef enum dt_neural_task_t
   NEURAL_TASK_UPSCALE_2X,
   NEURAL_TASK_UPSCALE_4X,
   NEURAL_TASK_RAW_DENOISE,
+  NEURAL_TASK_DEBLUR,
   NEURAL_TASK_COUNT,         // sentinel; used to size per-task arrays
 } dt_neural_task_t;
 
@@ -287,6 +300,7 @@ typedef struct dt_lib_neural_restore_t
   GtkWidget *raw_denoise_page;
   GtkWidget *denoise_page;
   GtkWidget *upscale_page;
+  GtkWidget *deblur_page;
   GtkWidget *scale_combo;
   GtkWidget *preview_area;
   GtkWidget *process_button;
@@ -295,6 +309,11 @@ typedef struct dt_lib_neural_restore_t
   char warning_text[128];
   GtkWidget *recovery_slider;
   GtkWidget *raw_strength_slider;
+  GtkWidget *deblur_strength_slider;
+  GtkWidget *deblur_model_combo;
+  // active deblur model when the deblur tab last looked: the loaded
+  // context and the cached preview belong to it
+  char *deblur_model;
   dt_neural_task_t task;
   dt_restore_env_t *env;
   dt_restore_context_t *cached_ctx;
@@ -328,6 +347,9 @@ typedef struct dt_lib_neural_restore_t
   float *export_pixels;
   int export_w;
   int export_h;
+  // export_pixels hold the image before any processing (deblur tab), not
+  // the processed export of the other tabs
+  gboolean export_is_source;
   unsigned char *export_cairo;
   int export_cairo_stride;
   // fingerprint of the history the cached preview + export were built
@@ -469,6 +491,7 @@ typedef struct dt_neural_preview_result_t
   float *export_pixels;
   int export_w;
   int export_h;
+  gboolean export_is_source;
   int sequence;
   int width;
   int height;
@@ -489,7 +512,7 @@ const char *name(dt_lib_module_t *self)
 
 const char *description(dt_lib_module_t *self)
 {
-  return _("AI-based image restoration: denoise and upscale");
+  return _("AI-based image restoration: denoise, upscale and deblur");
 }
 
 dt_view_type_flags_t views(dt_lib_module_t *self)
@@ -716,6 +739,8 @@ static dt_restore_context_t *_load_for_task(dt_restore_env_t *env,
       return dt_restore_load_upscale_x2(env);
     case NEURAL_TASK_UPSCALE_4X:
       return dt_restore_load_upscale_x4(env);
+    case NEURAL_TASK_DEBLUR:
+      return dt_restore_load_deblur(env);
     default:
       return NULL;
   }
@@ -731,6 +756,7 @@ static const char *_task_log_name(const dt_neural_task_t task)
     case NEURAL_TASK_RAW_DENOISE: return "raw denoise";
     case NEURAL_TASK_UPSCALE_2X:  return "upscale 2x";
     case NEURAL_TASK_UPSCALE_4X:  return "upscale 4x";
+    case NEURAL_TASK_DEBLUR:      return "deblur";
     default:                      return "?";
   }
 }
@@ -745,6 +771,8 @@ static gboolean _task_model_available(dt_restore_env_t *env,
       return dt_restore_denoise_available(env);
     case NEURAL_TASK_RAW_DENOISE:
       return dt_restore_rawdenoise_available(env);
+    case NEURAL_TASK_DEBLUR:
+      return dt_restore_deblur_available(env);
     default:
       return dt_restore_upscale_available(env);
   }
@@ -803,6 +831,32 @@ static int _buf_row_writer(const float *scanline,
     dst[x * 4 + 3] = 0.0f;
   }
   return 0;
+}
+
+// row writer wrapper for deblur strength: out = in + strength * (model -
+// in) per pixel, the plain blend the deblur models need (the DWT detail
+// recovery of denoise would put the blur back), then the inner writer
+typedef struct _blend_writer_data_t
+{
+  const float *in_data;   // float4 RGBA, same size as the output
+  float strength;         // 0..1
+  float *scratch;         // [out_w * 3]
+  dt_restore_row_writer_t writer;
+  void *writer_data;
+} _blend_writer_data_t;
+
+static int _blend_row_writer(const float *scanline,
+                             const int out_w,
+                             const int y,
+                             void *user_data)
+{
+  _blend_writer_data_t *bd = (_blend_writer_data_t *)user_data;
+  const float *in = bd->in_data + (size_t)y * out_w * 4;
+  const float s = bd->strength;
+  for(int x = 0; x < out_w; x++)
+    for(int c = 0; c < 3; c++)
+      bd->scratch[x * 3 + c] = in[x * 4 + c] + s * (scanline[x * 3 + c] - in[x * 4 + c]);
+  return bd->writer(bd->scratch, out_w, y, bd->writer_data);
 }
 
 // row writer: convert and write 3ch float scanline to TIFF
@@ -952,7 +1006,8 @@ static int _ai_write_image(dt_imageio_module_data_t *data,
   // DWT detail recovery runs whenever strength < 100, mixing
   // (1 - strength/100) of the filtered residual back into the output.
   const float recovery_alpha = 1.0f - job->strength / 100.0f;
-  const gboolean need_buffer = (recovery_alpha > 0.0f && S == 1);
+  const gboolean is_deblur = (job->task == NEURAL_TASK_DEBLUR);
+  const gboolean need_buffer = (recovery_alpha > 0.0f && S == 1 && !is_deblur);
 
   int res;
   if(need_buffer)
@@ -1024,11 +1079,23 @@ static int _ai_write_image(dt_imageio_module_data_t *data,
                                 .scratch = scratch,
                                 .xform = xform,
                                 .xform_scratch = xform_scratch };
-    res = dt_restore_process_tiled(job->ctx, in_data,
-                                   width, height, S,
-                                   _tiff_row_writer,
-                                   &twd,
-                                   job->control_job);
+    float *blend_scratch = (is_deblur && recovery_alpha > 0.0f)
+      ? g_try_malloc((size_t)out_w * 3 * sizeof(float))
+      : NULL;
+    _blend_writer_data_t bwd = { .in_data = in_data,
+                                 .strength = job->strength / 100.0f,
+                                 .scratch = blend_scratch,
+                                 .writer = _tiff_row_writer,
+                                 .writer_data = &twd };
+    if(is_deblur && recovery_alpha > 0.0f && !blend_scratch)
+      res = 1;
+    else
+      res = dt_restore_process_tiled(job->ctx, in_data,
+                                     width, height, S,
+                                     blend_scratch ? _blend_row_writer : _tiff_row_writer,
+                                     blend_scratch ? (void *)&bwd : (void *)&twd,
+                                     job->control_job);
+    g_free(blend_scratch);
     g_free(scratch);
     g_free(xform_scratch);
   }
@@ -1148,6 +1215,7 @@ static const char *_task_pattern_key(const dt_neural_task_t task)
   {
     case NEURAL_TASK_RAW_DENOISE: return CONF_PATTERN_RAW_DENOISE;
     case NEURAL_TASK_DENOISE:     return CONF_PATTERN_DENOISE;
+    case NEURAL_TASK_DEBLUR:      return CONF_PATTERN_DEBLUR;
     default:                      return CONF_PATTERN_UPSCALE;
   }
 }
@@ -1176,7 +1244,8 @@ static void _migrate_output_dir(void)
   if(legacy && legacy[0])
   {
     const dt_neural_task_t tasks[]
-      = { NEURAL_TASK_RAW_DENOISE, NEURAL_TASK_DENOISE, NEURAL_TASK_UPSCALE_2X };
+      = { NEURAL_TASK_RAW_DENOISE, NEURAL_TASK_DENOISE, NEURAL_TASK_UPSCALE_2X,
+          NEURAL_TASK_DEBLUR };
     for(size_t i = 0; i < sizeof(tasks) / sizeof(*tasks); i++)
     {
       char *current = _task_output_pattern(tasks[i]);
@@ -1414,24 +1483,17 @@ static int _process_raw_denoise_bayer(dt_neural_job_t *j,
   return res;
 }
 
-// linear variant: darktable's demosaic runs inside raw_restore_linear,
-// so there's no CFA buffer to hand in. output is a 3ch linear DNG
-static int _process_raw_denoise_linear(dt_neural_job_t *j,
-                                       const dt_imgid_t imgid,
-                                       const char *out_filename,
-                                       const char *src_path,
-                                       const dt_image_t *img_meta)
+// write a 3ch camera RGB buffer (no white balance) as a LinearRaw DNG
+// with the source's EXIF and embedded preview; frees rgb
+static int _write_linear_dng(const dt_imgid_t imgid,
+                             const char *out_filename,
+                             const char *src_path,
+                             const dt_image_t *img_meta,
+                             float *rgb,
+                             const int w,
+                             const int h)
 {
-  float *rgb = NULL;
-  int w = 0, h = 0;
-  int res = dt_restore_raw_linear(j->ctx, imgid, &rgb, &w, &h,
-                                  j->raw_strength, j->control_job);
-  if(res != 0 || !rgb)
-  {
-    g_free(rgb);
-    return res ? res : 1;
-  }
-
+  int res = 0;
   uint8_t *exif_blob = NULL;
   const int exif_len = dt_exif_read_blob(&exif_blob, src_path, imgid,
                                          FALSE, w, h, TRUE);
@@ -1463,7 +1525,120 @@ static int _process_raw_denoise_linear(dt_neural_job_t *j,
   g_free(exif_blob);
   dt_free_align(rgb);
   if(res != 0) g_unlink(out_filename);
-  if(res == 0) _mark_neural_restore_output(out_filename);
+  return res;
+}
+
+// linear variant: darktable's demosaic runs inside raw_restore_linear,
+// so there's no CFA buffer to hand in. output is a 3ch linear DNG
+static int _process_raw_denoise_linear(dt_neural_job_t *j,
+                                       const dt_imgid_t imgid,
+                                       const char *out_filename,
+                                       const char *src_path,
+                                       const dt_image_t *img_meta)
+{
+  float *rgb = NULL;
+  int w = 0, h = 0;
+  const int res = dt_restore_raw_linear(j->ctx, imgid, &rgb, &w, &h,
+                                        j->raw_strength, j->control_job);
+  if(res != 0 || !rgb)
+  {
+    g_free(rgb);
+    return res ? res : 1;
+  }
+  const int rc = _write_linear_dng(imgid, out_filename, src_path, img_meta, rgb, w, h);
+  if(rc == 0) _mark_neural_restore_output(out_filename);
+  return rc;
+}
+
+static gboolean _image_is_raw(const dt_imgid_t imgid)
+{
+  const dt_image_t *img = dt_image_cache_get(imgid, 'r');
+  const gboolean raw = img && dt_image_is_raw(img);
+  dt_image_cache_read_release(img);
+  return raw;
+}
+
+// deblur of a raw: blend the model output (lin_rec2020) with its input by
+// strength and take it back to camera RGB without white balance, for
+// the DNG
+typedef struct _deblur_dng_writer_t
+{
+  const float *src;   // RGBA lin_rec2020, the model input
+  float *out;         // 3ch camera RGB
+  int width;
+  float strength;
+  float cam_from_rec2020[9];
+} _deblur_dng_writer_t;
+
+static int _deblur_dng_row_writer(const float *scanline,
+                                  const int out_w,
+                                  const int y,
+                                  void *user_data)
+{
+  _deblur_dng_writer_t *wd = user_data;
+  const float *in = wd->src + (size_t)4 * wd->width * y;
+  float *out = wd->out + (size_t)3 * wd->width * y;
+  const float s = wd->strength;
+  for(int x = 0; x < out_w; x++)
+  {
+    float v[3];
+    for(int c = 0; c < 3; c++)
+      v[c] = in[4 * x + c] + s * (scanline[3 * x + c] - in[4 * x + c]);
+    mat3mulv(out + 3 * x, wd->cam_from_rec2020, v);
+  }
+  return 0;
+}
+
+// deblur works on the image before any processing (as the deblur iop,
+// right after demosaic): a raw gives a LinearRaw DNG to edit from scratch
+// as raw denoise does, other images a TIFF of their deblurred pixels
+static int _process_deblur_one(dt_neural_job_t *j,
+                               const dt_imgid_t imgid,
+                               const char *out_filename,
+                               const char *src_path,
+                               dt_neural_format_params_t *fmt_params)
+{
+  const dt_image_t *cached = dt_image_cache_get(imgid, 'r');
+  if(!cached) return 1;
+  dt_image_t img_meta = *cached;
+  dt_image_cache_read_release(cached);
+  const gboolean raw = dt_image_is_raw(&img_meta);
+
+  float *src = NULL;
+  int w = 0, h = 0;
+  _deblur_dng_writer_t wd = { .strength = j->strength / 100.0f };
+  if(dt_restore_source_rec2020(imgid, &src, &w, &h, wd.cam_from_rec2020) || !src)
+  {
+    dt_control_log(_("deblur: cannot load source image"));
+    return 1;
+  }
+
+  int res;
+  if(raw)
+  {
+    wd.src = src;
+    wd.width = w;
+    wd.out = dt_alloc_align_float((size_t)3 * w * h);
+    _setup_restore_for_linear_input(j->ctx, j->preserve_wide_gamut);
+    res = wd.out ? dt_restore_process_tiled(j->ctx, src, w, h, 1, _deblur_dng_row_writer, &wd,
+                                            j->control_job)
+                 : 1;
+    if(res == 0)
+      res = _write_linear_dng(imgid, out_filename, src_path, &img_meta, wd.out, w, h);
+    else
+      dt_free_align(wd.out);
+  }
+  else
+  {
+    uint8_t *exif = NULL;
+    const int exif_len = dt_exif_read_blob(&exif, src_path, imgid, FALSE, w, h, TRUE);
+    fmt_params->parent.width = w;
+    fmt_params->parent.height = h;
+    res = _ai_write_image((dt_imageio_module_data_t *)fmt_params, out_filename, src,
+                          DT_COLORSPACE_NONE, NULL, exif, exif_len, imgid, 1, 1, NULL, FALSE);
+    g_free(exif);
+  }
+  dt_free_align(src);
   return res;
 }
 
@@ -1555,6 +1730,7 @@ static int32_t _process_job_run(dt_job_t *job)
 
   const char *task_name = (j->task == NEURAL_TASK_DENOISE)     ? _("denoise")
                         : (j->task == NEURAL_TASK_RAW_DENOISE) ? _("raw denoise")
+                        : (j->task == NEURAL_TASK_DEBLUR)      ? _("deblur")
                         :                                        _("upscale");
   char msg[256];
   snprintf(msg, sizeof(msg), _("loading %s model..."), task_name);
@@ -1660,9 +1836,10 @@ static int32_t _process_job_run(dt_job_t *job)
     }
     g_free(out_dir_resolved);
 
-    // raw denoise writes DNG; RGB denoise/upscale writes TIFF
+    // raw denoise and deblur of a raw write DNG; RGB tasks write TIFF
     const char *ext
-      = (j->task == NEURAL_TASK_RAW_DENOISE) ? "dng" : "tif";
+      = (j->task == NEURAL_TASK_RAW_DENOISE
+         || (j->task == NEURAL_TASK_DEBLUR && _image_is_raw(imgid))) ? "dng" : "tif";
 
     // find unique filename: base.<ext>, base_1.<ext>, ...
     char filename[PATH_MAX];
@@ -1698,6 +1875,7 @@ static int32_t _process_job_run(dt_job_t *job)
     snprintf(msg, sizeof(msg),
              (j->task == NEURAL_TASK_DENOISE)      ? _("denoising image %d/%d...")
              : (j->task == NEURAL_TASK_RAW_DENOISE) ? _("raw denoising image %d/%d...")
+             : (j->task == NEURAL_TASK_DEBLUR)      ? _("deblurring image %d/%d...")
              : (j->task == NEURAL_TASK_UPSCALE_2X)  ? _("upscaling 2x image %d/%d...")
              :                                       _("upscaling 4x image %d/%d..."),
              count + 1, total);
@@ -1709,6 +1887,12 @@ static int32_t _process_job_run(dt_job_t *job)
       step_err = _process_raw_denoise_one(j, imgid, filename, srcpath);
       if(step_err)
         dt_control_log(_("raw denoise failed for image %d"), imgid);
+    }
+    else if(j->task == NEURAL_TASK_DEBLUR)
+    {
+      step_err = _process_deblur_one(j, imgid, filename, srcpath, &fmt_params);
+      if(step_err)
+        dt_control_log(_("deblur failed for image %d"), imgid);
     }
     else
     {
@@ -1894,7 +2078,8 @@ static void _update_info_label(dt_lib_neural_restore_t *d)
       const gboolean preserve = dt_conf_key_exists(CONF_PRESERVE_WIDE_GAMUT)
         ? dt_conf_get_bool(CONF_PRESERVE_WIDE_GAMUT) : TRUE;
       const char *msg = (scale == 1 && preserve)
-        ? _("wide-gamut preserved, not denoised")
+        ? (d->task == NEURAL_TASK_DEBLUR ? _("wide-gamut preserved, not deblurred")
+                                         : _("wide-gamut preserved, not denoised"))
         : _("wide-gamut clipped");
       if(d->info_text_right[0])
       {
@@ -1959,14 +2144,15 @@ static void _task_changed(dt_lib_neural_restore_t *d)
   // output ICC profile applies to the exported TIFF, and
   // preserve-wide-gamut is part of the sRGB-gamma wrapper around the
   // denoise-nind model. bpp + ICC apply to any TIFF-emitting task
-  // (denoise + upscale); preserve-wide-gamut only matters for denoise
-  // (upscale has no pixel-to-pixel correspondence to pass through).
+  // (denoise + upscale + deblur); preserve-wide-gamut only matters for
+  // denoise and deblur (upscale has no pixel-to-pixel correspondence to
+  // pass through).
   // raw denoise writes a DNG directly from the sensor-space inference
   // result, so none of these knobs apply to it
   const gboolean tiff_knobs_visible
     = (d->task != NEURAL_TASK_RAW_DENOISE);
   const gboolean wide_gamut_visible
-    = (d->task == NEURAL_TASK_DENOISE);
+    = (d->task == NEURAL_TASK_DENOISE || d->task == NEURAL_TASK_DEBLUR);
   if(d->bpp_combo)
     gtk_widget_set_visible(d->bpp_combo, tiff_knobs_visible);
   if(d->compress_combo)
@@ -2078,6 +2264,29 @@ static void _rebuild_cairo_after(dt_lib_neural_restore_t *d)
   const int w = d->preview_w;
   const int h = d->preview_h;
   const int stride = d->cairo_stride;
+  if(d->task == NEURAL_TASK_DEBLUR)
+  {
+    // deblur: plain blend before -> after, as in the batch
+    const float s = (dt_conf_key_exists(CONF_DEBLUR_STRENGTH)
+                     ? dt_conf_get_float(CONF_DEBLUR_STRENGTH) : 100.0f) / 100.0f;
+    for(int y = 0; y < h; y++)
+    {
+      uint32_t *row = (uint32_t *)(d->cairo_after + y * stride);
+      for(int x = 0; x < w; x++)
+      {
+        const int si = (y * w + x) * 3;
+        uint8_t c8[3];
+        for(int c = 0; c < 3; c++)
+        {
+          const float v = d->preview_before[si + c]
+                          + s * (d->preview_after[si + c] - d->preview_before[si + c]);
+          c8[c] = (uint8_t)(_linear_to_srgb(v) * 255.0f + 0.5f);
+        }
+        row[x] = ((uint32_t)c8[0] << 16) | ((uint32_t)c8[1] << 8) | (uint32_t)c8[2];
+      }
+    }
+    return;
+  }
   // strength = 100 → no recovery (max denoise visible); strength = 0
   // → full filtered detail back. preview mirrors batch semantics.
   const float strength = dt_conf_key_exists(CONF_STRENGTH)
@@ -2150,12 +2359,16 @@ static gboolean _preview_result_idle(gpointer data)
     d->export_pixels = res->export_pixels;
     d->export_w = res->export_w;
     d->export_h = res->export_h;
+    d->export_is_source = res->export_is_source;
     d->export_cairo = NULL;
   }
 
   // pre-compute DWT-filtered luminance detail for instant slider response
-  d->preview_detail = dt_restore_compute_dwt_detail(res->before, res->after,
-                                                    res->width, res->height);
+  // (not for deblur, whose strength is a plain blend)
+  d->preview_detail = (res->task == NEURAL_TASK_DEBLUR)
+    ? NULL
+    : dt_restore_compute_dwt_detail(res->before, res->after,
+                                    res->width, res->height);
 
   // rebuild cached cairo surface data
   g_free(d->cairo_before);
@@ -2204,6 +2417,28 @@ static gpointer _preview_thread(gpointer data)
     pixels = pd->reuse_pixels;
     pixels_w = pd->reuse_w;
     pixels_h = pd->reuse_h;
+  }
+  else if(pd->task == NEURAL_TASK_DEBLUR)
+  {
+    // deblur sees the image before any processing (see
+    // _process_deblur_one), at full size
+    float *src = NULL;
+    int sw = 0, sh = 0;
+    if(!dt_restore_source_rec2020(pd->imgid, &src, &sw, &sh, NULL) && src)
+    {
+      cap.pixels = g_try_malloc((size_t)sw * sh * 4 * sizeof(float));
+      if(cap.pixels)
+      {
+        memcpy(cap.pixels, src, (size_t)sw * sh * 4 * sizeof(float));
+        cap.cap_w = sw;
+        cap.cap_h = sh;
+      }
+    }
+    dt_free_align(src);
+    pixels = cap.pixels;
+    pixels_w = cap.cap_w;
+    pixels_h = cap.cap_h;
+    owns_pixels = TRUE;
   }
   else
   {
@@ -2440,6 +2675,7 @@ static gpointer _preview_thread(gpointer data)
   // only pass export pixels on fresh export (owned by cap).
   // on reuse, the main thread already has them cached
   result->export_pixels = owns_pixels ? cap.pixels : NULL;
+  result->export_is_source = (pd->task == NEURAL_TASK_DEBLUR);
   result->export_w = pixels_w;
   result->export_h = pixels_h;
   result->sequence = pd->sequence;
@@ -2809,6 +3045,7 @@ static gboolean _preview_raw_result_idle(gpointer data)
     d->export_pixels = res->take_export_pixels;
     d->export_w = res->export_thumb_w;
     d->export_h = res->export_thumb_h;
+    d->export_is_source = FALSE;
     d->export_cairo = NULL;  // rebuilt on demand by picker
     res->take_export_pixels = NULL;
   }
@@ -3486,7 +3723,8 @@ static void _trigger_preview(dt_lib_module_t *self)
   // the raw worker exports its own thumbnail and never reads this
   pd->have_export = (d->export_pixels != NULL);
   if(d->task != NEURAL_TASK_RAW_DENOISE
-     && d->export_pixels && d->export_w > 0 && d->export_h > 0)
+     && d->export_pixels && d->export_w > 0 && d->export_h > 0
+     && d->export_is_source == (d->task == NEURAL_TASK_DEBLUR))
   {
     const size_t n = (size_t)d->export_w * d->export_h * 4;
     float *dup = g_try_malloc(n * sizeof(float));
@@ -3514,7 +3752,8 @@ static void _trigger_preview(dt_lib_module_t *self)
 }
 
 // map notebook page index to task. pages are ordered in the notebook as:
-//   0 = raw denoise, 1 = denoise, 2 = upscale (with scale_combo picking 2x/4x)
+//   0 = raw denoise, 1 = denoise, 2 = upscale (with scale_combo picking 2x/4x),
+//   3 = deblur
 static dt_neural_task_t _task_from_page(dt_lib_neural_restore_t *d,
                                         const int page)
 {
@@ -3522,6 +3761,7 @@ static dt_neural_task_t _task_from_page(dt_lib_neural_restore_t *d,
   {
     case 0: return NEURAL_TASK_RAW_DENOISE;
     case 1: return NEURAL_TASK_DENOISE;
+    case 3: return NEURAL_TASK_DEBLUR;
     default:
     {
       const int scale_pos = dt_bauhaus_combobox_get(d->scale_combo);
@@ -3591,6 +3831,19 @@ static void _raw_strength_slider_changed(GtkWidget *widget,
     _schedule_raw_strength_reblend(self);
 }
 
+static void _deblur_strength_slider_changed(GtkWidget *widget,
+                                            dt_lib_module_t *self)
+{
+  dt_lib_neural_restore_t *d = (dt_lib_neural_restore_t *)self->data;
+  dt_conf_set_float(CONF_DEBLUR_STRENGTH,
+                    dt_bauhaus_slider_get(d->deblur_strength_slider));
+  if(d->preview_ready && d->task == NEURAL_TASK_DEBLUR)
+  {
+    _rebuild_cairo_after(d);
+    gtk_widget_queue_draw(d->preview_area);
+  }
+}
+
 static void _process_clicked(GtkWidget *widget, gpointer user_data)
 {
   dt_lib_module_t *self = (dt_lib_module_t *)user_data;
@@ -3612,6 +3865,9 @@ static void _process_clicked(GtkWidget *widget, gpointer user_data)
   job_data->scale = _task_scale(d->task);
   job_data->strength = dt_conf_key_exists(CONF_STRENGTH)
     ? dt_conf_get_float(CONF_STRENGTH) : 100.0f;
+  if(d->task == NEURAL_TASK_DEBLUR)
+    job_data->strength = dt_conf_key_exists(CONF_DEBLUR_STRENGTH)
+      ? dt_conf_get_float(CONF_DEBLUR_STRENGTH) : 100.0f;
   // raw denoise strength: 0..100 in UI, 0..1 for the pipeline
   job_data->raw_strength = dt_conf_key_exists(CONF_RAW_STRENGTH)
     ? dt_conf_get_float(CONF_RAW_STRENGTH) / 100.0f
@@ -4360,6 +4616,59 @@ static void _image_changed_callback(gpointer instance,
 }
 
 
+// list the installed deblur models; the choice is the active model of
+// task deblur, shared with preferences > AI and the deblur iop
+static void _deblur_models_populate(dt_lib_neural_restore_t *d)
+{
+  char *active = dt_ai_models_get_active_for_task("deblur");
+  ++darktable.gui->reset;
+  dt_bauhaus_combobox_clear(d->deblur_model_combo);
+  int n = 0, sel = -1;
+  const int count = dt_ai_models_get_count();
+  for(int i = 0; i < count; i++)
+  {
+    dt_ai_model_t *m = dt_ai_models_get_by_index(i);
+    if(m && m->task && !strcmp(m->task, "deblur")
+       && (m->status == DT_AI_MODEL_DOWNLOADED
+           || m->status == DT_AI_MODEL_UPDATE_AVAILABLE))
+    {
+      dt_bauhaus_combobox_add_full(d->deblur_model_combo,
+                                   m->name && m->name[0] ? m->name : m->id,
+                                   DT_BAUHAUS_COMBOBOX_ALIGN_LEFT,
+                                   g_strdup(m->id), g_free, TRUE);
+      if(!g_strcmp0(m->id, active)) sel = n;
+      n++;
+    }
+    dt_ai_model_free(m);
+  }
+  // no active model, or one that is not installed: say so rather than
+  // show the first entry as if it were in use
+  if(sel < 0)
+  {
+    dt_bauhaus_combobox_add_full(d->deblur_model_combo,
+                                 n ? _("none selected") : _("none installed"),
+                                 DT_BAUHAUS_COMBOBOX_ALIGN_LEFT,
+                                 NULL, NULL, FALSE);
+    sel = n;
+  }
+  dt_bauhaus_combobox_set(d->deblur_model_combo, sel);
+  gtk_widget_set_sensitive(d->deblur_model_combo, n > 0);
+  --darktable.gui->reset;
+  g_free(active);
+}
+
+static void _deblur_model_combo_changed(GtkWidget *w,
+                                        dt_lib_module_t *self)
+{
+  if(darktable.gui->reset) return;
+  const char *id = dt_bauhaus_combobox_get_data(w);
+  if(!id) return;
+  dt_ai_models_set_active_for_task("deblur", id);
+  // preferences > AI and the deblur iop follow the active model through
+  // this signal; this module handles it in _ai_models_changed_callback
+  DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_AI_MODELS_CHANGED);
+}
+
 static void _ai_models_changed_callback(gpointer instance,
                                         dt_lib_module_t *self)
 {
@@ -4371,6 +4680,32 @@ static void _ai_models_changed_callback(gpointer instance,
   d->model_available = _check_model_available(d, d->task);
   _update_info_label(d);
   _update_button_sensitivity(d);
+
+  // the deblur model can change here or in preferences > AI: the loaded
+  // context and the cached preview of the old model must not be reused
+  _deblur_models_populate(d);
+  char *active = dt_ai_models_get_active_for_task("deblur");
+  if(g_strcmp0(active, d->deblur_model))
+  {
+    g_free(d->deblur_model);
+    d->deblur_model = active;
+    active = NULL;
+    dt_pthread_mutex_lock(&d->ctx_lock);
+    if(d->cached_ctx && d->cached_task == NEURAL_TASK_DEBLUR)
+    {
+      dt_restore_unref(d->cached_ctx);
+      d->cached_ctx = NULL;
+    }
+    dt_pthread_mutex_unlock(&d->ctx_lock);
+    _preview_cache_free_slot(d, NEURAL_TASK_DEBLUR);
+    if(d->task == NEURAL_TASK_DEBLUR)
+    {
+      d->preview_ready = FALSE;
+      gtk_widget_queue_draw(d->preview_area);
+      _schedule_preview_refresh(self, 150);
+    }
+  }
+  g_free(active);
 }
 static void _bpp_combo_changed(GtkWidget *w,
                                dt_lib_module_t *self)
@@ -4521,6 +4856,8 @@ void gui_init(dt_lib_module_t *self)
                                             _("AI denoising"));
   d->upscale_page     = dt_ui_notebook_page(d->notebook, N_("upscale"),
                                             _("AI upscaling"));
+  d->deblur_page      = dt_ui_notebook_page(d->notebook, N_("deblur"),
+                                            _("AI defocus deblurring"));
 
   // raw denoise page: strength slider. 100 = full model output,
   // 0 = unchanged source CFA, linear blend in raw ADC space
@@ -4563,6 +4900,36 @@ void gui_init(dt_lib_module_t *self)
                                 0, _scale_combo_changed, self,
                                 N_("2x"), N_("4x"));
   dt_gui_box_add(d->upscale_page, d->scale_combo);
+
+  // deblur page: model, the active model of task deblur
+  d->deblur_model_combo = dt_bauhaus_combobox_new_action(DT_ACTION(self));
+  dt_bauhaus_widget_set_label(d->deblur_model_combo, NULL, N_("model"));
+  gtk_widget_set_tooltip_text(d->deblur_model_combo,
+                              _("deblur model, also used by the deblur module.\n"
+                                "models are installed in preferences > AI"));
+  g_signal_connect(G_OBJECT(d->deblur_model_combo), "value-changed",
+                   G_CALLBACK(_deblur_model_combo_changed), self);
+  dt_gui_box_add(d->deblur_page, d->deblur_model_combo);
+  _deblur_models_populate(d);
+  d->deblur_model = dt_ai_models_get_active_for_task("deblur");
+
+  // deblur page: strength slider, a plain blend between the source (0%)
+  // and the model output (100%)
+  const float saved_deblur_strength = dt_conf_key_exists(CONF_DEBLUR_STRENGTH)
+    ? dt_conf_get_float(CONF_DEBLUR_STRENGTH) : 100.0f;
+  d->deblur_strength_slider = dt_bauhaus_slider_new_action(DT_ACTION(self),
+                                                           0.0f, 100.0f, 1.0f,
+                                                           saved_deblur_strength, 0);
+  dt_bauhaus_widget_set_label(d->deblur_strength_slider, NULL, N_("strength"));
+  dt_bauhaus_slider_set_format(d->deblur_strength_slider, "%");
+  gtk_widget_set_tooltip_text(d->deblur_strength_slider,
+                              /* xgettext:no-c-format */
+                              _("blend between the source (0%) and the deblurred "
+                                "output (100%)"));
+  g_signal_connect(G_OBJECT(d->deblur_strength_slider), "value-changed",
+                   G_CALLBACK(_deblur_strength_slider_changed), self);
+  dt_gui_box_add(d->deblur_page, d->deblur_strength_slider);
+
 
   // restore saved tab
   const int saved_page = dt_conf_get_int(CONF_ACTIVE_PAGE);
@@ -4810,6 +5177,7 @@ void gui_cleanup(dt_lib_module_t *self)
     g_free(d->cairo_after);
     g_free(d->export_pixels);
     g_free(d->export_cairo);
+    g_free(d->deblur_model);
     g_free(d->preview_hash);
 
     g_free(d->preview_full_cfa);

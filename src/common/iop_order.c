@@ -89,6 +89,7 @@ const dt_iop_order_entry_t legacy_order[] = {
   { { 7.0f }, "rawdenoise", 0},
   { { 8.0f }, "demosaic", 0},
   { { 8.5f }, "demosaicscale", 0},
+  { { 8.7f }, "deblur", 0},         // defocus deblurring (AI): before any denoise, sharpening or blur
   { { 9.0f }, "mask_manager", 0},
   { {10.0f }, "denoiseprofile", 0},
   { {11.0f }, "tonemap", 0},
@@ -193,6 +194,7 @@ const dt_iop_order_entry_t v30_order[] = {
   { { 7.0f }, "rawdenoise", 0},
   { { 8.0f }, "demosaic", 0},
   { { 8.5f }, "demosaicscale", 0},
+  { { 8.7f }, "deblur", 0},         // defocus deblurring (AI): before any denoise, sharpening or blur
   { { 9.0f }, "denoiseprofile", 0},
   { {10.0f }, "bilateral", 0},
   { {11.0f }, "rotatepixels", 0},
@@ -319,6 +321,7 @@ const dt_iop_order_entry_t v50_order[] = {
   { { 7.0f }, "rawdenoise", 0},
   { { 8.0f }, "demosaic", 0},
   { { 8.5f }, "demosaicscale", 0},
+  { { 8.7f }, "deblur", 0},         // defocus deblurring (AI): before any denoise, sharpening or blur
   { { 9.0f }, "denoiseprofile", 0},
   { {10.0f }, "bilateral", 0},
   { {11.0f }, "rotatepixels", 0},
@@ -447,6 +450,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 7.0f }, "rawdenoise", 0 },
   { { 8.0f }, "demosaic", 0 },
   { { 8.5f }, "demosaicscale", 0 },
+  { { 8.7f }, "deblur", 0 },        // defocus deblurring (AI): before any denoise, sharpening or blur
   // all the modules between [8.5; 28] expect linear RGB, so they need to be moved after colorin
   { { 28.0f }, "colorin", 0 },
   // moved modules : (copy-pasted in the same order)
@@ -575,6 +579,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 7.0f }, "rawdenoise", 0 },
   { { 8.0f }, "demosaic", 0 },
   { { 8.5f }, "demosaicscale", 0 },
+  { { 8.7f }, "deblur", 0 },        // defocus deblurring (AI): before any denoise, sharpening or blur
   // all the modules between [8.5; 28] expect linear RGB, so they need to be moved after colorin
   { { 28.0f }, "colorin", 0 },
   // moved modules : (copy-pasted in the same order)
@@ -781,6 +786,7 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   _insert_before_after(iop_order_list, "colorbalance", "colorharmonizer", TRUE);
   _insert_before_after(iop_order_list, "colisa", "c2g", TRUE);
   _insert_before_after(iop_order_list, "crop", "depthfocus", TRUE);
+  _insert_before_after(iop_order_list, "demosaicscale", "deblur", FALSE);
 }
 
 static dt_iop_order_t _ioppr_get_default_iop_order_version(const dt_imgid_t imgid)

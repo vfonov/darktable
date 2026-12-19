@@ -1809,6 +1809,13 @@
     <longdescription>when an image with the depth focus module is exported without a depth map, estimate the depth first. otherwise the module leaves the image unchanged and logs a warning. an out-of-date depth map is used as in the darkroom. estimating the depth can take minutes without a GPU.</longdescription>
   </dtconfig>
   <dtconfig prefs="darkroom" section="modules">
+    <name>plugins/darkroom/deblur/compute_on_export</name>
+    <type>bool</type>
+    <default>false</default>
+    <shortdescription>deblur: compute on export if missing</shortdescription>
+    <longdescription>when an image with the deblur module is exported before the module was computed, run the deblur model first. otherwise the module leaves the image unchanged and logs a warning. an out-of-date result is used as in the darkroom. the model takes many minutes per image without a GPU.</longdescription>
+  </dtconfig>
+  <dtconfig prefs="darkroom" section="modules">
     <name>plugins/darkroom/hide_default_presets</name>
     <type>bool</type>
     <default>false</default>

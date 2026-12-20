@@ -582,6 +582,8 @@ void dt_print_nts_ext(const char *msg, ...)
 
 int dt_worker_threads();
 size_t dt_get_available_mem();
+// memory the system can give without swapping, in bytes; 0 if unknown
+size_t dt_get_system_free_mem();
 size_t dt_get_singlebuffer_mem();
 
 void dt_dump_pfm_file(const char *pipe,

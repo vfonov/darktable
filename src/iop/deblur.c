@@ -46,6 +46,7 @@
  * step = iscale / s. */
 
 #include "bauhaus/bauhaus.h"
+#include "ai/backend.h"
 #include "common/ai/restore.h"
 #include "common/ai/restore_rgb.h"
 #include "common/ai_models.h"
@@ -579,18 +580,24 @@ static _result_t *_compute(const _job_t *j, dt_job_t *job)
   if(!rgba) return NULL;
 
   dt_restore_env_t *env = dt_restore_env_init();
-  dt_restore_context_t *ctx = env ? dt_restore_load_deblur(env) : NULL;
+  // the residual is allocated next to the model
+  const double residual_mb = 3.0 * sizeof(float) * W * H / DT_MEGA;
+  dt_restore_memory_plan_t plan = { 0 };
+  const gboolean fits = env && dt_restore_deblur_plan_memory(env, residual_mb, 0, &plan);
+  dt_restore_context_t *ctx = fits ? dt_restore_load_deblur(env) : NULL;
   _result_t *r = NULL;
   if(!env)
     dt_control_log(_("deblur: AI features are disabled, enable them in preferences > AI"));
+  else if(!fits && plan.tile)
+    dt_control_log(_("deblur: not enough memory, %.1f GB needed and %.1f GB free;"
+                     " close other applications and try again"),
+                   (plan.need_mb + DT_AI_MEMORY_MARGIN_MB) / 1024.0, plan.free_mb / 1024.0);
   else if(!ctx)
     dt_control_log(_("deblur: cannot load a deblur model, install one in preferences > AI"
                      " (start darktable with -d ai for details)"));
   else
   {
     const dt_colorspaces_color_profile_t *work = dt_colorspaces_get_work_profile(j->imgid);
-    dt_restore_set_profile(ctx, work ? work->profile : NULL);
-    dt_restore_set_preserve_wide_gamut(ctx, TRUE);
     r = g_new0(_result_t, 1);
     r->imgid = j->imgid;
     r->instance = j->instance;
@@ -602,7 +609,23 @@ static _result_t *_compute(const _job_t *j, dt_job_t *job)
     if(job) dt_control_job_set_progress_message(job, _("deblur: %s"), r->model_id);
     _writer_t wr = { .rgba = rgba, .residual = r->residual, .width = W };
     const double t0 = dt_get_wtime();
-    if(!r->residual || dt_restore_process_tiled(ctx, rgba, W, H, 1, _residual_row, &wr, job))
+    gboolean ok = FALSE;
+    for(int attempt = 0; ctx && r->residual && attempt < 2 && !ok; attempt++)
+    {
+      dt_restore_set_profile(ctx, work ? work->profile : NULL);
+      dt_restore_set_preserve_wide_gamut(ctx, TRUE);
+      dt_restore_set_tile_size(ctx, plan.tile);
+      ok = !dt_restore_process_tiled(ctx, rgba, W, H, 1, _residual_row, &wr, job);
+      if(ok || attempt || (job && dt_control_job_get_state(job) == DT_JOB_STATE_CANCELLED)) break;
+      // a failed run may be an allocation that failed: once more, a rung
+      // down the memory ladder (no arena or a smaller tile)
+      dt_restore_unref(ctx);
+      ctx = dt_restore_deblur_plan_memory(env, residual_mb, plan.rung + 1, &plan)
+        ? dt_restore_load_deblur(env) : NULL;
+      if(ctx) dt_print(DT_DEBUG_AI, "[deblur] image %d: inference failed, retrying with tile %d",
+                       j->imgid, plan.tile);
+    }
+    if(!ok)
     {
       if(!job || dt_control_job_get_state(job) != DT_JOB_STATE_CANCELLED)
         dt_control_log(_("deblur: inference failed"));
@@ -612,8 +635,8 @@ static _result_t *_compute(const _job_t *j, dt_job_t *job)
     else
     {
       r->seconds = dt_get_wtime() - t0;
-      dt_print(DT_DEBUG_AI | DT_DEBUG_PERF, "[deblur] image %d: %dx%d with %s in %.1f s", j->imgid, W, H,
-               r->model_id, r->seconds);
+      dt_print(DT_DEBUG_AI | DT_DEBUG_PERF, "[deblur] image %d: %dx%d with %s, tile %d, in %.1f s",
+               j->imgid, W, H, r->model_id, plan.tile, r->seconds);
       _cache_save(r);
     }
   }

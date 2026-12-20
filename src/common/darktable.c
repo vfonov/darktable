@@ -775,6 +775,41 @@ static inline size_t _get_total_memory()
 #endif
 }
 
+size_t dt_get_system_free_mem()
+{
+#if defined(__linux__)
+  FILE *f = g_fopen("/proc/meminfo", "rb");
+  if(!f) return 0;
+  size_t mem = 0;
+  char *line = NULL;
+  size_t len = 0;
+  while(getline(&line, &len, f) != -1)
+    if(!strncmp(line, "MemAvailable:", 13))
+    {
+      mem = (size_t)atol(line + 13) * 1024lu;
+      break;
+    }
+  fclose(f);
+  free(line);
+  return mem;
+#elif defined(__APPLE__)
+  // pages the kernel hands out without swapping: free, inactive (file
+  // cache and idle pages) and purgeable
+  vm_statistics64_data_t vm;
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if(host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS)
+    return 0;
+  return ((size_t)vm.free_count + vm.inactive_count + vm.purgeable_count) * (size_t)vm_page_size;
+#elif defined _WIN32
+  MEMORYSTATUSEX memInfo;
+  memInfo.dwLength = sizeof(MEMORYSTATUSEX);
+  if(!GlobalMemoryStatusEx(&memInfo)) return 0;
+  return memInfo.ullAvailPhys;
+#else
+  return 0;
+#endif
+}
+
 static size_t _get_mipmap_size()
 {
   dt_sys_resources_t *res = &darktable.dtresources;

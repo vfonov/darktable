@@ -642,6 +642,74 @@ int dt_restore_run_patch_3ch_raw(dt_restore_context_t *ctx,
   return dt_ai_run(ctx->ai_ctx, &input, 1, &output, 1);
 }
 
+// LaKDNet tiles smaller than this see too little of the blur around them
+#define DEBLUR_MIN_TILE 512
+#define DEBLUR_TILE_STEP 128
+
+// estimate in MB for a deblur model whose manifest has no "memory_mb":
+// the largest LaKDNet export measured (realj-l-fp16), see
+// tools/deblur/install_model.sh
+static double _deblur_fallback_mb(const dt_ai_cpu_arena_t arena, const double mpx)
+{
+  return arena == DT_AI_CPU_ARENA_OFF ? 250.0 + 4650.0 * mpx : 250.0 + 6700.0 * mpx;
+}
+
+gboolean dt_restore_deblur_plan_memory(dt_restore_env_t *env,
+                                       const double extra_mb,
+                                       const int first,
+                                       dt_restore_memory_plan_t *plan)
+{
+  memset(plan, 0, sizeof(*plan));
+  if(!env || !env->ai_env) return FALSE;
+  char *model_id = dt_ai_models_get_active_for_task(TASK_DEBLUR);
+  const dt_ai_model_info_t *info
+    = model_id && model_id[0] ? dt_ai_get_model_info_by_id(env->ai_env, model_id) : NULL;
+  if(!info)
+  {
+    g_free(model_id);
+    return FALSE;
+  }
+  const int tile = _resolve_tile_size(info, NULL);
+  const int pad = MAX(1, dt_ai_model_attribute_int(info, "pad_multiple", 1));
+  const double free_mb = dt_ai_free_memory_mb();
+
+  // rungs: 0 = manifest tile, exact arena; 1 = no arena; 2.. = smaller tiles
+  int n = 2;
+  for(int t = tile - DEBLUR_TILE_STEP; t >= DEBLUR_MIN_TILE; t -= DEBLUR_TILE_STEP) n++;
+  gboolean fits = FALSE;
+  for(int rung = MAX(0, first); rung < n && !fits; rung++)
+  {
+    const dt_ai_cpu_arena_t arena = rung == 0 ? DT_AI_CPU_ARENA_EXACT : DT_AI_CPU_ARENA_OFF;
+    const int t = rung < 2 ? tile : (tile - (rung - 1) * DEBLUR_TILE_STEP) / pad * pad;
+    const double mpx = (double)t * t / 1e6;
+    double mb = dt_ai_model_memory_mb(info, arena, mpx);
+    if(mb < 0.0) mb = _deblur_fallback_mb(arena, mpx);
+    plan->rung = rung;
+    plan->tile = t;
+    plan->arena = arena;
+    plan->need_mb = mb + extra_mb;
+    plan->free_mb = free_mb;
+    fits = free_mb <= 0.0 || plan->need_mb <= free_mb - DT_AI_MEMORY_MARGIN_MB;
+  }
+  dt_print(DT_DEBUG_AI,
+           "[restore] %s: %s tile %d, %s arena, needs %.0f MB, %.0f MB free (margin %d MB)",
+           model_id, fits ? "using" : "does not fit even with", plan->tile,
+           plan->arena == DT_AI_CPU_ARENA_OFF ? "no" : "exact", plan->need_mb, free_mb,
+           DT_AI_MEMORY_MARGIN_MB);
+  if(fits) dt_ai_env_set_cpu_arena(env->ai_env, plan->arena);
+  g_free(model_id);
+  return fits;
+}
+
+gboolean dt_restore_set_tile_size(dt_restore_context_t *ctx, const int tile_size)
+{
+  if(!ctx || ctx->tile_blend != DT_RESTORE_TILE_LINEAR || tile_size % ctx->pad_multiple
+     || 2 * ctx->overlap >= tile_size)
+    return FALSE;
+  ctx->tile_size = tile_size;
+  return TRUE;
+}
+
 int dt_restore_get_tile_size(const dt_restore_context_t *ctx)
 {
   return ctx ? ctx->tile_size : 0;

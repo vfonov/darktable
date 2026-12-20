@@ -68,6 +68,14 @@ struct dt_depth_context_t
   int multiple;
 };
 
+// peak memory of a model whose manifest has no "memory_mb", in MB: the
+// largest export of the family, as tools/depthfocus/install_model.sh
+// records it (default arena, else none)
+#define DEPTHPRO_FALLBACK_MB 14400.0
+#define DEPTHPRO_FALLBACK_OFF_MB 7900.0
+#define UNIDEPTH_FALLBACK_MB 6250.0
+#define UNIDEPTH_FALLBACK_OFF_MB 4650.0
+
 static const float _imagenet_mean[3] = { 0.485f, 0.456f, 0.406f };
 static const float _imagenet_std[3] = { 0.229f, 0.224f, 0.225f };
 
@@ -153,6 +161,36 @@ dt_depth_context_t *dt_depth_load(dt_ai_environment_t *env,
   }
   dt_print(DT_DEBUG_AI, "[depth] loaded model '%s' (%s)", id, info->arch);
   return ctx;
+}
+
+gboolean dt_depth_plan_memory(dt_ai_environment_t *env,
+                              const char *model_id,
+                              double *need_mb,
+                              double *free_mb)
+{
+  *need_mb = 0.0;
+  *free_mb = dt_ai_free_memory_mb();
+  const dt_ai_model_info_t *info = env && model_id ? dt_ai_get_model_info_by_id(env, model_id) : NULL;
+  if(!info) return FALSE;
+  // fixed input size: the estimate does not depend on the image
+  const gboolean depthpro = info->arch && !strcmp(info->arch, "depthpro");
+  gboolean fits = FALSE;
+  dt_ai_cpu_arena_t arena = DT_AI_CPU_ARENA_DEFAULT;
+  while(TRUE)
+  {
+    *need_mb = dt_ai_model_memory_mb(info, arena, 0.0);
+    if(*need_mb < 0.0)
+      *need_mb = arena == DT_AI_CPU_ARENA_OFF ? (depthpro ? DEPTHPRO_FALLBACK_OFF_MB : UNIDEPTH_FALLBACK_OFF_MB)
+                                              : (depthpro ? DEPTHPRO_FALLBACK_MB : UNIDEPTH_FALLBACK_MB);
+    fits = *free_mb <= 0.0 || *need_mb <= *free_mb - DT_AI_MEMORY_MARGIN_MB;
+    if(fits || arena == DT_AI_CPU_ARENA_OFF) break;
+    arena = DT_AI_CPU_ARENA_OFF;
+  }
+  if(fits) dt_ai_env_set_cpu_arena(env, arena);
+  dt_print(DT_DEBUG_AI, "[depth] %s: %s %s arena, needs %.0f MB, %.0f MB free (margin %d MB)",
+           model_id, fits ? "using" : "does not fit even with",
+           arena == DT_AI_CPU_ARENA_OFF ? "no" : "the default", *need_mb, *free_mb, DT_AI_MEMORY_MARGIN_MB);
+  return fits;
 }
 
 void dt_depth_free(dt_depth_context_t *ctx)

@@ -264,6 +264,43 @@ gboolean dt_restore_upscale_available(dt_restore_env_t *env);
 // @return TRUE if a deblur model is configured and present
 gboolean dt_restore_deblur_available(dt_restore_env_t *env);
 
+// --- memory ---
+
+// how the active deblur model runs within the free system memory
+typedef struct dt_restore_memory_plan_t
+{
+  int rung;       // position in the ladder of dt_restore_deblur_plan_memory()
+  int tile;       // tile size
+  int arena;      // dt_ai_cpu_arena_t of the model's session
+  double need_mb; // estimated peak, extra_mb included
+  double free_mb; // free system memory, 0 if unknown
+} dt_restore_memory_plan_t;
+
+// @brief choose the tile size and CPU arena of the active deblur model
+//
+// tries, from rung `first` on: the manifest's tile with the exact arena,
+// the same tile with no arena (same result, slower), then smaller tiles
+// with no arena down to 512 px (less context for the model). the first
+// whose estimate (manifest "memory_mb") plus extra_mb fits the free
+// memory less DT_AI_MEMORY_MARGIN_MB wins, and its arena is set on env
+// for the next load. with free memory unknown the first rung is taken
+//
+// @param env environment handle
+// @param extra_mb memory the caller allocates next to the inference
+// @param first first rung to try (0, or a failed plan's rung + 1)
+// @param plan filled in; when nothing fits, the last rung tried
+// @return TRUE if the plan fits
+gboolean dt_restore_deblur_plan_memory(dt_restore_env_t *env,
+                                       double extra_mb,
+                                       int first,
+                                       dt_restore_memory_plan_t *plan);
+
+// @brief replace the tile size of a loaded context (dynamic-shape models
+//        with linear tile blending only), as chosen by
+//        dt_restore_deblur_plan_memory()
+// @return TRUE if the tile size was accepted
+gboolean dt_restore_set_tile_size(dt_restore_context_t *ctx, int tile_size);
+
 // --- tile size ---
 
 // @brief get tile overlap for a given scale factor
@@ -320,7 +357,9 @@ int dt_restore_run_patch_3ch_raw(dt_restore_context_t *ctx,
 // the static ONNX exports declare a fixed input H×W; this returns it
 // in packed-space (i.e. model-input units, half-sensor for bayer).
 // callers must tile at exactly this size — there is no fallback for
-// inference failures since the graph is static.
+// inference failures since the graph is static. dynamic-shape models
+// with linear tile blending may run smaller tiles, see
+// dt_restore_set_tile_size().
 //
 // @param ctx loaded restore context
 // @return tile size, or 0 if ctx is NULL

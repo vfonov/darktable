@@ -164,6 +164,24 @@ cfg = {
         "tile_blend": "linear",
     },
 }
+# peak memory of the deblur task in MB: [base, per megapixel of tile] per
+# ONNX Runtime CPU arena ("exact", none "off"), measured with the CPU
+# provider: peak RSS of test_deblur_task on one tile of 512, 768 and 1024
+# px, less the 40 MB of the process before the model loads, fitted and
+# rounded up to cover every point. darktable picks the tile and arena
+# from it, see dt_restore_deblur_plan_memory()
+small = {"exact": [150, 4600], "off": [150, 2550]}
+memory = {
+    "dpdd-l": {"exact": [250, 6100], "off": [250, 3800]},
+    "lfdpdd-s": small, "dpdd-s": small, "lfdof-s": small, "realj-s": small,
+    "lfdpdd-s-fp16": {"exact": [200, 4750], "off": [200, 3100]},
+    "lfdpdd-s-int8": {"exact": [150, 4450], "off": [100, 2550]},
+    "realj-s-fp16": {"exact": [200, 4700], "off": [200, 3100]},
+    "realj-l": {"exact": [250, 6050], "off": [250, 3800]},
+    "realj-l-fp16": {"exact": [250, 6700], "off": [250, 4650]},
+}.get(model_id.replace("deblur-lakdnet-", ""))
+if memory:
+    cfg["attributes"]["memory_mb"] = memory
 with open(os.path.join(d, "config.json"), "w") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")

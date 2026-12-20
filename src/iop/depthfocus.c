@@ -1109,7 +1109,9 @@ static dt_depth_map_t *_estimate(const _job_t *j, dt_job_t *job, const gint *can
     dt_control_job_set_progress(job, 0.2);
   }
   dt_ai_environment_t *env = dt_ai_env_init(NULL);
-  dt_depth_context_t *ctx = env ? dt_depth_load(env, j->model_id) : NULL;
+  double need_mb = 0.0, free_mb = 0.0;
+  const gboolean fits = env && j->model_id && dt_depth_plan_memory(env, j->model_id, &need_mb, &free_mb);
+  dt_depth_context_t *ctx = fits ? dt_depth_load(env, j->model_id) : NULL;
   dt_depth_map_t *map = NULL;
   if(ctx && !_cancelled(job, cancel))
   {
@@ -1131,6 +1133,10 @@ static dt_depth_map_t *_estimate(const _job_t *j, dt_job_t *job, const gint *can
   }
   else if(!env)
     dt_control_log(_("depth focus: AI features are disabled, enable them in preferences > AI"));
+  else if(!fits && need_mb > 0.0)
+    dt_control_log(_("depth focus: not enough memory for the depth model, %.1f GB needed and %.1f GB free;"
+                     " close other applications or choose a smaller model"),
+                   (need_mb + DT_AI_MEMORY_MARGIN_MB) / 1024.0, free_mb / 1024.0);
   else if(!ctx && j->model_id)
     dt_control_log(_("depth focus: cannot load the depth model '%s', start darktable with -d ai for details"),
                    j->model_id);

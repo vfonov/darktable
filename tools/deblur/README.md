@@ -86,6 +86,27 @@ tile flush with the edge, linear weight ramps, reflect padding of the
 bottom and right edge to a multiple of 8. The keys are optional for the
 other tasks, which keep their behaviour when they are absent.
 
+`install_model.sh` adds the measured memory of the model, in MB:
+
+```json
+"memory_mb": { "exact": [250, 6100], "off": [250, 3800] }
+```
+
+`[base, per megapixel of tile]` for ONNX Runtime's CPU memory arena grown
+by what each request needs ("exact") and with no arena ("off"). Before it
+runs the model, darktable picks the first of: the 1024 tile with the exact
+arena; the same without an arena (same result, about twice the time on the
+CPU); tiles of 896 down to 512 without an arena (each tile sees less of the
+image). It takes the first whose estimate, plus the result buffer, leaves
+1.5 GB of the system's free memory, and otherwise refuses with a message
+(`-d ai` logs the choice). If a run fails, it tries once more a step down.
+The numbers are the peak RSS of `test_deblur_task` on one tile of 512, 768
+and 1024 px with the CPU provider, less the 40 MB of the process before
+the model loads (ORT's default arena, doubling its chunks, took 7.5 GB for
+lfdpdd-s at 1024). A model without them gets those of the largest export.
+`DT_AI_FREE_MEMORY_MB` in the environment replaces the free memory, to
+test this.
+
 ## Copy to another machine
 
 With the source tree (and its `models/lakdnet` export) on that
@@ -292,8 +313,10 @@ process, from `maxrss.py`:
 | lfdpdd-s | 1467 s (24.5 min) | 1476 s | 22616 s | 12.7 GB |
 | dpdd-l | 2509 s (41.8 min) | 2518 s | 38604 s | 14.8 GB |
 
-About 15 cores busy throughout (CPU time / wall = 15.3). Plan for 16 GB of
-free memory for a 26 MP image on the CPU.
+About 15 cores busy throughout (CPU time / wall = 15.3). These runs used ONNX
+Runtime's default arena, before the memory planning of the install
+section. With the exact arena, lfdpdd-s took 1653 s (two builds ran
+alongside) with a peak RSS of 6.3 GB.
 
 **Comparison sheets** (`work/sheets/index.html`): DSC00057 (Sony, 50 mm
 f/2, people at 9 m), DSCF5282 (Fuji, 27 mm f/4.5, sunset with a defocused
@@ -334,8 +357,9 @@ published.
 - Pixels outside sRGB (1 % margin) are passed through, not deblurred, so
   saturated colours can stay soft next to deblurred neighbours. Unlike
   denoise, the per-pixel pass-through is not smoothed over 5x5.
-- The model runs once on the whole image at full resolution: about 7 GB of
-  memory, and minutes on the CPU. Changing anything before the module
+- The model runs once on the whole image at full resolution: 5 to 7 GB of
+  memory for the model at its 1024 tile (see the install section for less),
+  and minutes on the CPU. Changing anything before the module
   marks the result out of date; it is not recomputed by itself.
 - Drawn shapes of modules before deblur are not part of the input hash: a
   moved spot in retouch does not mark the result out of date.

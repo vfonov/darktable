@@ -72,6 +72,15 @@ GList *dt_depth_models(void);
 dt_depth_context_t *dt_depth_load(dt_ai_environment_t *env,
                                   const char *model_id);
 void dt_depth_free(dt_depth_context_t *ctx);
+/* choose the CPU arena of model_id for the free system memory: ONNX
+   Runtime's default arena, else none (slower), when the estimate
+   (manifest "memory_mb") leaves DT_AI_MEMORY_MARGIN_MB free. sets it on
+   env for the next dt_depth_load(). FALSE if neither fits; need_mb and
+   free_mb (0 if unknown) are filled in either way */
+gboolean dt_depth_plan_memory(dt_ai_environment_t *env,
+                              const char *model_id,
+                              double *need_mb,
+                              double *free_mb);
 const char *dt_depth_model_id(const dt_depth_context_t *ctx);
 
 /* depth grid size for an image of full_w x full_h */

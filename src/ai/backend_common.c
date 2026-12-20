@@ -19,6 +19,7 @@
 #include "backend.h"
 #include "common/darktable.h"
 #include "common/file_location.h"
+#include "common/math.h"
 #include "control/conf.h"
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -685,6 +686,27 @@ double dt_ai_model_attribute_double(const dt_ai_model_info_t *info,
     result = json_node_get_double(v);
   if(p) g_object_unref(p);
   return result;
+}
+
+double dt_ai_model_memory_mb(const dt_ai_model_info_t *info,
+                             const dt_ai_cpu_arena_t arena,
+                             const double megapixels)
+{
+  const char *key = arena == DT_AI_CPU_ARENA_OFF     ? "memory_mb.off"
+                  : arena == DT_AI_CPU_ARENA_EXACT ? "memory_mb.exact"
+                                                   : "memory_mb.default";
+  int n = 0;
+  int *v = dt_ai_model_attribute_int_array(info, key, &n);
+  const double mb = n == 2 ? v[0] + v[1] * megapixels : -1.0;
+  g_free(v);
+  return mb;
+}
+
+double dt_ai_free_memory_mb(void)
+{
+  const char *fake = g_getenv("DT_AI_FREE_MEMORY_MB");
+  if(fake && fake[0]) return g_ascii_strtod(fake, NULL);
+  return (double)dt_get_system_free_mem() / DT_MEGA;
 }
 
 char *dt_ai_model_attribute_string(const dt_ai_model_info_t *info,

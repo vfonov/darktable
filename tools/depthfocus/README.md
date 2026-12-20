@@ -54,6 +54,15 @@ than by copying files.
 The script header lists which export file becomes which model file.
 `DEPTHPRO_SRC` and `UNIDEPTH_SRC` override the source directories.
 
+`config.json` also gets the measured peak memory of one estimate,
+`"memory_mb": { "default": [MB, 0], "off": [MB, 0] }`, with ONNX
+Runtime's default CPU arena and with none (CPU provider, from 1.9 GB for
+UniDepth-S int8 to 14.4 GB for Depth Pro fp32; 1.05 to 7.9 GB without the
+arena, about 1.3 to 1.5 times slower). darktable estimates with the
+default arena if that leaves 1.5 GB of the system's free memory, else
+without one, and otherwise refuses with a message (`-d ai` logs the
+choice; `DT_AI_FREE_MEMORY_MB` replaces the free memory, to test it).
+
 The models directory is `~/.local/share/darktable/models` unless the hidden
 darktablerc key `plugins/ai/models_path` says otherwise (there is no GUI
 field for it).

@@ -83,3 +83,9 @@ void dt_loc_get_user_cache_dir(char *cachedir, size_t bufsize)
   g_strlcpy(cachedir, dir, bufsize);
   g_free(dir);
 }
+
+size_t dt_get_system_free_mem()
+{
+  /* 0 is what the real one returns when it cannot tell */
+  return 0;
+}

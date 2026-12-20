@@ -114,6 +114,31 @@ write_config() {  # write_config DIR ID NAME DESCRIPTION ARCH LICENSE SOURCE ATT
 EOF
 }
 
+# peak memory of one estimate in MB, the manifest's "memory_mb": [base,
+# per megapixel] per ONNX Runtime CPU arena ("default", none "off"),
+# measured with the CPU provider: peak RSS of test_depth_task on a
+# 1536x1024 grid with a focal length, less the 40 MB of the process
+# before the model loads, rounded up to 50 MB. the input size is fixed,
+# so 0 per megapixel. darktable refuses to estimate when the system has
+# not that much free
+memory_json() {  # memory_json ID
+  case $1 in
+    depth-depthpro)                echo 14400 7900 ;;
+    depth-depthpro-fp16)           echo 13100 7300 ;;
+    depth-unidepth-v2-small)       echo 2200 1250 ;;
+    depth-unidepth-v2-small-fp16)  echo 2300 1450 ;;
+    depth-unidepth-v2-small-int8)  echo 1900 1050 ;;
+    depth-unidepth-v2-base)        echo 3300 2050 ;;
+    depth-unidepth-v2-base-fp16)   echo 3550 2450 ;;
+    depth-unidepth-v2-base-int8)   echo 2600 1550 ;;
+    depth-unidepth-v2-large)       echo 5600 4200 ;;
+    depth-unidepth-v2-large-fp16)  echo 6250 4650 ;;
+    depth-unidepth-v2-large-int8)  echo 3800 2350 ;;
+  esac | while read -r on off; do
+    echo "\"memory_mb\": { \"default\": [$on, 0], \"off\": [$off, 0] }"
+  done
+}
+
 installed=()
 for m in "${models[@]}"; do
   case "$m" in
@@ -134,7 +159,7 @@ for m in "${models[@]}"; do
       fi
       write_config "$d" "$id" "depth pro $prec" \
         "Apple Depth Pro metric depth, $prec, ONNX from onnx-community/DepthPro-ONNX" \
-        depthpro "Apple ASCL" "$DEPTHPRO_REPO (commit $DEPTHPRO_COMMIT)" "{}"
+        depthpro "Apple ASCL" "$DEPTHPRO_REPO (commit $DEPTHPRO_COMMIT)" "{ $(memory_json $id) }"
       ;;
     unidepth-[sbl]|unidepth-[sbl]-fp16|unidepth-[sbl]-int8)
       size=${m#unidepth-}; size=${size%%-*}
@@ -160,7 +185,7 @@ print(*p['ratio_bounds'],*p['pixels_bounds'],p['shape_multiple'])" "$d/model_met
       write_config "$d" "$id" "unidepth v2 $label $prec" \
         "UniDepth V2 ViT-$SIZE metric depth with confidence, $prec" \
         unidepth-v2 "CC BY-NC 4.0" "https://github.com/lpiccinelli-eth/UniDepth" \
-        "{ \"camera_model\": \"model_cam.onnx\", \"ratio_min\": $rlo, \"ratio_max\": $rhi, \"pixels_min\": $plo, \"pixels_max\": $phi, \"shape_multiple\": $mult }"
+        "{ \"camera_model\": \"model_cam.onnx\", \"ratio_min\": $rlo, \"ratio_max\": $rhi, \"pixels_min\": $plo, \"pixels_max\": $phi, \"shape_multiple\": $mult, $(memory_json $id) }"
       ;;
     *) die "unknown model $m" ;;
   esac

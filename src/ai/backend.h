@@ -276,6 +276,30 @@ int *dt_ai_model_attribute_int_array(const dt_ai_model_info_t *info,
                                      const char *key,
                                      int *out_count);
 
+/**
+ * @brief Peak memory of one run of a model, from its manifest.
+ *
+ * The attribute "memory_mb" holds, per CPU arena ("default", "exact",
+ * "off"), the pair [base, per_mpx] measured with the CPU provider: the
+ * process grows by base + per_mpx * megapixels of the input tensor while
+ * the model is loaded and runs. Models with a fixed input size give 0
+ * per_mpx.
+ * @return the estimate in MB, or a negative value if the manifest has none.
+ */
+double dt_ai_model_memory_mb(const dt_ai_model_info_t *info,
+                             dt_ai_cpu_arena_t arena,
+                             double megapixels);
+
+/**
+ * @brief Memory the system can give without swapping, in MB; 0 if unknown.
+ *        DT_AI_FREE_MEMORY_MB in the environment replaces it, to test the
+ *        low memory paths.
+ */
+double dt_ai_free_memory_mb(void);
+
+// free memory a model run leaves to the rest of darktable and the system
+#define DT_AI_MEMORY_MARGIN_MB 1536
+
 /* --- Discovery --- */
 
 /**

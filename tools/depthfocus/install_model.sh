@@ -54,6 +54,9 @@ DEPTHPRO_REPO=https://huggingface.co/onnx-community/DepthPro-ONNX
 DEPTHPRO_COMMIT=feefb662b967b477367485dc4f133aeecd638ba4
 
 die() { echo "install_model.sh: $*" >&2; exit 1; }
+# absolute path with symlinks resolved, the target need not exist
+# (realpath -m is GNU only; macOS has no -m, and no realpath before 13)
+abspath() { python3 -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$1"; }
 
 models=()
 while [ $# -gt 0 ]; do
@@ -68,20 +71,20 @@ while [ $# -gt 0 ]; do
 done
 [ ${#models[@]} -gt 0 ] || die "no model given (see --help)"
 
-case "$(realpath -m "$CONFIGDIR")" in
+case "$(abspath "$CONFIGDIR")" in
   "$HOME/.config/darktable"|"$HOME/.config/darktable/"*) die "refusing to touch the real darktable configdir" ;;
 esac
 if [ -n "$MODELS_ONLY" ]; then
-  MODELS_DIR=$(realpath -m "$MODELS_ONLY")
+  MODELS_DIR=$(abspath "$MODELS_ONLY")
 else
-  MODELS_DIR=$(realpath -m "$CONFIGDIR/models")
+  MODELS_DIR=$(abspath "$CONFIGDIR/models")
 fi
 mkdir -p "$MODELS_DIR"
 
 place() {  # place SRC DEST: symlink or copy one file
   [ -f "$1" ] || die "missing $1"
   rm -f "$2"
-  if [ $COPY = 1 ]; then cp "$1" "$2"; else ln -s "$(realpath "$1")" "$2"; fi
+  if [ $COPY = 1 ]; then cp "$1" "$2"; else ln -s "$(abspath "$1")" "$2"; fi
 }
 
 fetch_depthpro() {  # fetch_depthpro FILE...: download missing files, pinned commit
@@ -136,7 +139,8 @@ for m in "${models[@]}"; do
     unidepth-[sbl]|unidepth-[sbl]-fp16|unidepth-[sbl]-int8)
       size=${m#unidepth-}; size=${size%%-*}
       prec=fp32; [[ "$m" == *-fp16 ]] && prec=fp16; [[ "$m" == *-int8 ]] && prec=int8
-      case $size in s) vit=vits; label=small ;; b) vit=vitb; label=base ;; l) vit=vitl; label=large ;; esac
+      # no ${size^^}: bash 3.2 (macOS) has no case conversion
+      case $size in s) vit=vits; label=small; SIZE=S ;; b) vit=vitb; label=base; SIZE=B ;; l) vit=vitl; label=large; SIZE=L ;; esac
       id=depth-unidepth-v2-$label; [ $prec != fp32 ] && id=$id-$prec
       src="$UNIDEPTH_SRC/$vit"
       [ -d "$src/image_dyn_$prec" ] || die "no UniDepth export in $src/image_dyn_$prec"
@@ -154,7 +158,7 @@ for m in "${models[@]}"; do
 import json,sys;p=json.load(open(sys.argv[1]))['preprocessing']
 print(*p['ratio_bounds'],*p['pixels_bounds'],p['shape_multiple'])" "$d/model_meta.json")
       write_config "$d" "$id" "unidepth v2 $label $prec" \
-        "UniDepth V2 ViT-${size^^} metric depth with confidence, $prec" \
+        "UniDepth V2 ViT-$SIZE metric depth with confidence, $prec" \
         unidepth-v2 "CC BY-NC 4.0" "https://github.com/lpiccinelli-eth/UniDepth" \
         "{ \"camera_model\": \"model_cam.onnx\", \"ratio_min\": $rlo, \"ratio_max\": $rhi, \"pixels_min\": $plo, \"pixels_max\": $phi, \"shape_multiple\": $mult }"
       ;;
@@ -174,7 +178,8 @@ rc="$CONFIGDIR/darktablerc"
 touch "$rc"
 setkey() {  # setkey KEY VALUE
   if grep -q "^$1=" "$rc"; then
-    sed -i "s|^$1=.*|$1=$2|" "$rc"
+    # no sed -i: GNU and BSD sed disagree on its argument
+    sed "s|^$1=.*|$1=$2|" "$rc" > "$rc.tmp" && mv "$rc.tmp" "$rc"
   else
     echo "$1=$2" >> "$rc"
   fi

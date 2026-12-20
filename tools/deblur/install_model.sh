@@ -54,6 +54,9 @@ ACTIVE=0
 MODELS_ONLY=
 
 die() { echo "install_model.sh: $*" >&2; exit 1; }
+# absolute path with symlinks resolved, the target need not exist
+# (realpath -m is GNU only, macOS has no -m)
+abspath() { python3 -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$1"; }
 
 args=()
 while [ $# -gt 0 ]; do
@@ -68,11 +71,12 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -n "$MODELS_ONLY" ]; then
-  MODELS_DIR=$(realpath -m "$MODELS_ONLY")
-  models=("${args[@]}")
+  MODELS_DIR=$(abspath "$MODELS_ONLY")
+  # bash 3.2 (macOS) treats an empty "${args[@]}" as unbound under set -u
+  models=(${args[@]+"${args[@]}"})
 else
   [ ${#args[@]} -ge 2 ] || die "usage: install_model.sh CONFIGDIR MODEL [MODEL...] (see --help)"
-  CONFIGDIR=$(realpath -m "${args[0]}")
+  CONFIGDIR=$(abspath "${args[0]}")
   case "$CONFIGDIR" in
     "$HOME/.config/darktable"|"$HOME/.config/darktable/"*) die "refusing to touch the real darktable configdir" ;;
   esac
@@ -177,7 +181,8 @@ rc="$CONFIGDIR/darktablerc"
 touch "$rc"
 setkey() {  # setkey KEY VALUE
   if grep -q "^$1=" "$rc"; then
-    sed -i "s|^$1=.*|$1=$2|" "$rc"
+    # no sed -i: GNU and BSD sed disagree on its argument
+    sed "s|^$1=.*|$1=$2|" "$rc" > "$rc.tmp" && mv "$rc.tmp" "$rc"
   else
     echo "$1=$2" >> "$rc"
   fi

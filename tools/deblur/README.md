@@ -92,11 +92,12 @@ With the source tree (and its `models/lakdnet` export) on that
 machine, run there:
 
 ```bash
-tools/deblur/deploy_models.sh                              # list the models, and which are installed
-tools/deblur/deploy_models.sh dpdd-l lfdpdd-s              # into ~/.local/share/darktable/models
-tools/deblur/deploy_models.sh dpdd-l --to /some/models/dir # where plugins/ai/models_path points
+tools/install_ai_models.sh                              # list the models, and which are installed
+tools/install_ai_models.sh dpdd-l lfdpdd-s              # into ~/.local/share/darktable/models
+tools/install_ai_models.sh dpdd-l --to /some/models/dir # where plugins/ai/models_path points
 ```
 
+The same script installs the depth models (`tools/depthfocus/README.md`).
 The ONNX files are copied, not linked. Then choose the model in the
 neural restore deblur tab or in preferences > AI.
 

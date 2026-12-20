@@ -37,8 +37,9 @@ and a `config.json` that darktable needs, so install with the script rather
 than by copying files.
 
     # into your darktable models directory; the module lists it in
-    # "depth model"
-    tools/depthfocus/install_model.sh --models-dir ~/.local/share/darktable/models --copy depthpro
+    # "depth model". tools/install_ai_models.sh does the same for the depth
+    # and the deblur models, and without arguments lists them
+    tools/install_ai_models.sh depthpro unidepth-s
 
     # into a throwaway test configdir (default tools/depthfocus/work/dt-config);
     # this also sets plugins/ai/models_path and enables AI in its darktablerc

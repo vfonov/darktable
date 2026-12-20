@@ -61,6 +61,10 @@ struct dt_ai_context_t
   // TRUE when any output has symbolic/dynamic shape dims.
   // in that case dt_ai_run() lets ORT allocate outputs and copies back
   gboolean dynamic_outputs;
+
+  // DT_AI_CPU_ARENA_EXACT: the shared arena outlives the session, so
+  // each run hands its memory back (see _set_cpu_arena())
+  OrtRunOptions *run_options;
 };
 
 // minimum ORT API we accept. v18 = ORT 1.18, required for ROCm 6.0
@@ -2365,6 +2369,53 @@ int dt_ai_probe_provider(dt_ai_provider_t provider)
   return result;
 }
 
+// the process-wide arena of DT_AI_CPU_ARENA_EXACT, registered once in the
+// ORT environment: an arena that grows by what each request needs
+// (kSameAsRequested) instead of in doubling chunks
+static gpointer _register_exact_arena(gpointer data)
+{
+  const char *keys[] = { "arena_extend_strategy" };
+  const size_t values[] = { 1 }; // kSameAsRequested
+  OrtArenaCfg *cfg = NULL;
+  OrtMemoryInfo *info = NULL;
+  OrtStatus *status = g_ort.api->CreateArenaCfgV2(keys, values, 1, &cfg);
+  if(!status) status = g_ort.api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &info);
+  if(!status) status = g_ort.api->CreateAndRegisterAllocator(g_ort.env, info, cfg);
+  gboolean ok = TRUE;
+  if(status)
+  {
+    dt_print(DT_DEBUG_AI, "[darktable_ai] cannot register the exact CPU arena: %s",
+             g_ort.api->GetErrorMessage(status));
+    g_ort.api->ReleaseStatus(status);
+    ok = FALSE;
+  }
+  if(info) g_ort.api->ReleaseMemoryInfo(info);
+  if(cfg) g_ort.api->ReleaseArenaCfg(cfg);
+  return GINT_TO_POINTER(ok);
+}
+
+static void _set_cpu_arena(OrtSessionOptions *opts, const dt_ai_cpu_arena_t arena)
+{
+  static GOnce exact_once = G_ONCE_INIT;
+  OrtStatus *status = NULL;
+  if(arena == DT_AI_CPU_ARENA_EXACT)
+  {
+    if(GPOINTER_TO_INT(g_once(&exact_once, _register_exact_arena, NULL)))
+      status = g_ort.api->AddSessionConfigEntry(opts, "session.use_env_allocators", "1");
+  }
+  else if(arena == DT_AI_CPU_ARENA_OFF)
+    status = g_ort.api->DisableCpuMemArena(opts);
+  if(status)
+  {
+    dt_print(DT_DEBUG_AI, "[darktable_ai] CPU arena %d not set: %s", arena,
+             g_ort.api->GetErrorMessage(status));
+    g_ort.api->ReleaseStatus(status);
+  }
+  else if(arena != DT_AI_CPU_ARENA_DEFAULT)
+    dt_print(DT_DEBUG_AI, "[darktable_ai] CPU arena: %s",
+             arena == DT_AI_CPU_ARENA_EXACT ? "exact" : "off");
+}
+
 // ONNX Model Loading
 
 // load ONNX model from model_dir/model_file with dimension overrides.
@@ -2373,7 +2424,7 @@ dt_ai_context_t *
 dt_ai_onnx_load_ext(const char *model_dir, const char *model_file,
                     dt_ai_provider_t provider, dt_ai_opt_level_t opt_level,
                     const dt_ai_dim_override_t *dim_overrides, int n_overrides,
-                    uint32_t ep_flags)
+                    uint32_t ep_flags, dt_ai_cpu_arena_t cpu_arena)
 {
   if(!model_dir)
     return NULL;
@@ -2457,6 +2508,8 @@ dt_ai_onnx_load_ext(const char *model_dir, const char *model_file,
     }
   }
 
+  _set_cpu_arena(session_opts, cpu_arena);
+
   // optimize: enable hardware acceleration (AMD caches set at env init)
   _enable_acceleration(session_opts, provider, ep_flags);
 
@@ -2522,6 +2575,7 @@ dt_ai_onnx_load_ext(const char *model_dir, const char *model_file,
                                                   dim_overrides[i].value);
         if(s) g_ort.api->ReleaseStatus(s);
       }
+      _set_cpu_arena(session_opts, cpu_arena);
       if(fallbacks[fb].prov != DT_AI_PROVIDER_CPU)
         _enable_acceleration(session_opts, fallbacks[fb].prov, ep_flags);
 #ifdef _WIN32
@@ -2555,6 +2609,18 @@ dt_ai_onnx_load_ext(const char *model_dir, const char *model_file,
     g_ort.api->ReleaseStatus(status);
     dt_ai_unload_model(ctx);
     return NULL;
+  }
+
+  if(cpu_arena == DT_AI_CPU_ARENA_EXACT)
+  {
+    status = g_ort.api->CreateRunOptions(&ctx->run_options);
+    if(!status)
+      status = g_ort.api->AddRunConfigEntry(ctx->run_options, "memory.enable_memory_arena_shrinkage", "cpu:0");
+    if(status)
+    {
+      dt_print(DT_DEBUG_AI, "[darktable_ai] no arena shrinkage: %s", g_ort.api->GetErrorMessage(status));
+      g_ort.api->ReleaseStatus(status);
+    }
   }
 
   // resolve IO names
@@ -2890,7 +2956,7 @@ int dt_ai_run(
 
   // run
   status = g_ort.api->Run(ctx->session,
-                      NULL,
+                      ctx->run_options,
                       input_names,
                       (const OrtValue *const *)input_tensors,
                       num_inputs,
@@ -3199,6 +3265,8 @@ void dt_ai_unload_model(dt_ai_context_t *ctx)
   {
     if(ctx->session)
       g_ort.api->ReleaseSession(ctx->session);
+    if(ctx->run_options)
+      g_ort.api->ReleaseRunOptions(ctx->run_options);
     // note: OrtEnv is a shared singleton (g_ort.env), not per-context
     if(ctx->memory_info)
       g_ort.api->ReleaseMemoryInfo(ctx->memory_info);

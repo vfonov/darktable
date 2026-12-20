@@ -85,6 +85,7 @@ struct dt_ai_environment_t
 
   // default execution provider (read from config at init, override with dt_ai_env_set_provider)
   dt_ai_provider_t provider; // DT_AI_PROVIDER_AUTO = platform auto-detect
+  dt_ai_cpu_arena_t cpu_arena;
 
   GMutex lock; // thread safety for model list access
 };
@@ -466,13 +467,22 @@ dt_ai_provider_t dt_ai_env_get_provider(dt_ai_environment_t *env)
   return p;
 }
 
+void dt_ai_env_set_cpu_arena(dt_ai_environment_t *env, dt_ai_cpu_arena_t arena)
+{
+  if(!env)
+    return;
+  g_mutex_lock(&env->lock);
+  env->cpu_arena = arena;
+  g_mutex_unlock(&env->lock);
+}
+
 // =backend-specific load (defined in backend_onnx.c)
 
 extern dt_ai_context_t *
 dt_ai_onnx_load_ext(const char *model_dir, const char *model_file,
                     dt_ai_provider_t provider, dt_ai_opt_level_t opt_level,
                     const dt_ai_dim_override_t *dim_overrides, int n_overrides,
-                    uint32_t ep_flags);
+                    uint32_t ep_flags, dt_ai_cpu_arena_t cpu_arena);
 
 static gboolean _provider_cpu_only(const dt_ai_model_info_t *info,
                                    const char *model_file,
@@ -558,6 +568,7 @@ dt_ai_context_t *dt_ai_load_model_ext(dt_ai_environment_t *env,
     }
   }
   char *backend_copy = g_strdup(backend);
+  const dt_ai_cpu_arena_t cpu_arena = env->cpu_arena;
   g_mutex_unlock(&env->lock);
 
   if(!model_dir)
@@ -572,7 +583,7 @@ dt_ai_context_t *dt_ai_load_model_ext(dt_ai_environment_t *env,
   if(strcmp(backend_copy, "onnx") == 0)
   {
     ctx = dt_ai_onnx_load_ext(model_dir, model_file, resolved, resolved_opt,
-                               dim_overrides, n_overrides, ep_flags);
+                               dim_overrides, n_overrides, ep_flags, cpu_arena);
   }
   else
   {

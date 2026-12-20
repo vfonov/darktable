@@ -184,6 +184,20 @@ typedef enum {
 } dt_ai_opt_level_t;
 
 /**
+ * @brief How ONNX Runtime pools CPU memory for the tensors of a run.
+ *
+ * Its default arena grows in doubling chunks: a LaKDNet deblur tile of
+ * 1024 px peaks at 7.5 GB that way, 5 GB with EXACT and 2.9 GB with OFF,
+ * which takes twice the time (CPU provider, Linux). Depth models gain
+ * nothing from EXACT.
+ */
+typedef enum {
+  DT_AI_CPU_ARENA_DEFAULT = 0, ///< ORT's arena (fastest, most memory)
+  DT_AI_CPU_ARENA_EXACT = 1,   ///< arena grown by what each request needs
+  DT_AI_CPU_ARENA_OFF = 2,     ///< no arena (least memory, slower)
+} dt_ai_cpu_arena_t;
+
+/**
  * @brief Library Environment Handle
  * Opaque handle representing the initialized AI library environment.
  */
@@ -320,6 +334,12 @@ void dt_ai_env_set_provider(dt_ai_environment_t *env, dt_ai_provider_t provider)
  * @return The currently set provider.
  */
 dt_ai_provider_t dt_ai_env_get_provider(dt_ai_environment_t *env);
+
+/**
+ * @brief Set the CPU memory arena of the models this environment loads
+ *        from now on (default DT_AI_CPU_ARENA_DEFAULT).
+ */
+void dt_ai_env_set_cpu_arena(dt_ai_environment_t *env, dt_ai_cpu_arena_t arena);
 
 /* --- Execution --- */
 

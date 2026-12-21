@@ -35,6 +35,17 @@ typedef enum dt_ai_model_status_t
 } dt_ai_model_status_t;
 
 /**
+ * @brief One file of a model that is not published as a .dtmodel archive
+ */
+typedef struct dt_ai_model_file_t
+{
+  char *url;             // where to download it from
+  char *name;            // file name in the model directory
+  char *checksum;        // "sha256:<hex>"
+  gint64 size;           // in bytes
+} dt_ai_model_file_t;
+
+/**
  * @brief Information about a single AI model
  */
 typedef struct dt_ai_model_t
@@ -54,6 +65,11 @@ typedef struct dt_ai_model_t
   char *min_version;     // minimum required version from registry
   char *spatial_dim_h;   // symbolic name of height dimension (default "height")
   char *spatial_dim_w;   // symbolic name of width dimension (default "width")
+  GList *files;          // dt_ai_model_file_t* the catalog lists for a model
+                         // with no .dtmodel archive; used unless repository
+                         // is set
+  char *files_host;      // where these files are published, for display
+  char *config;          // the config.json to install next to these files
   gboolean is_default;   // TRUE if model is a default model for its task
   gboolean from_catalog;  // TRUE when parsed from the bundled
                             // ai_models.json; FALSE when found on disk or
@@ -525,7 +541,15 @@ typedef struct dt_ai_model_card_t
 dt_ai_model_card_t *dt_ai_models_get_card(const char *model_id);
 
 /**
- * @brief Free a model card returned by dt_ai_models_get_card
+ * @brief Read the model card of a model that is not installed yet
+ * @param model A model of the bundled catalog
+ * @return Card struct (caller must free with dt_ai_model_card_free),
+ *         or NULL if the catalog does not carry one for this model
+ */
+dt_ai_model_card_t *dt_ai_model_get_catalog_card(const dt_ai_model_t *model);
+
+/**
+ * @brief Free a model card
  */
 void dt_ai_model_card_free(dt_ai_model_card_t *card);
 

@@ -1858,6 +1858,257 @@ static const char *_pick_fallback_active_unlocked(dt_ai_registry_t *registry,
 }
 
 #ifdef HAVE_AI_DOWNLOAD
+// download `url` into the cache directory and verify it against `checksum`
+// ("sha256:<hex>"). `what` names the file in error messages. returns an error
+// message, or NULL with the path of the verified file in `path`; the caller
+// owns both the string and the file
+static char *_download_file(dt_ai_download_data_t *dl,
+                            const char *url,
+                            const char *checksum,
+                            const char *what,
+                            char **path)
+{
+  // this string is about to name a file, and versions.json comes from a
+  // repository that need not be trusted
+  const char *digest = g_str_has_prefix(checksum, "sha256:")
+    ? checksum + strlen("sha256:")
+    : NULL;
+  if(!digest
+     || strspn(digest, "0123456789abcdefABCDEF") != 64
+     || digest[64])
+    return g_strdup_printf(_("malformed checksum for %s"), what);
+
+  dt_print(DT_DEBUG_AI, "[ai_models] downloading: %s", url);
+
+  // write to a .part temp file so interrupted transfers can resume from
+  // the partial bytes; rename to final path only on success.
+  // named for the content, not the asset: two repositories publish the
+  // same <id>.dtmodel, and so do two releases of one. resuming across them
+  // splices unrelated bytes into a file that then fails verification for
+  // no reason the user can act on
+  char *cache_name = g_strdup_printf("%s.dtmodel", digest);
+  char *final_path = g_build_filename(dl->registry->cache_dir, cache_name, NULL);
+  g_free(cache_name);
+  char *download_path = g_strconcat(final_path, ".part", NULL);
+
+  CURL *curl = curl_easy_init();
+  if(!curl)
+  {
+    g_free(final_path);
+    g_free(download_path);
+    return g_strdup(_("failed to initialize download"));
+  }
+  dt_curl_init(curl, FALSE);
+
+  curl_easy_setopt(curl, CURLOPT_URL, url);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, _curl_write_callback);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, dl);
+  curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, _curl_progress_callback);
+  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, dl);
+  curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+  // cap connect at 15s (default 300s is far too long for a UI path)
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+  // stalled-transfer abort: < 1 KB/s for 60s -> CURLE_OPERATION_TIMEDOUT,
+  // caught by the retry loop. no overall CURLOPT_TIMEOUT: a slow but
+  // progressing transfer isn't broken
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+
+  // retry with exponential backoff on transient failures; each attempt
+  // resumes from the .part file's current size via CURLOPT_RESUME_FROM_LARGE
+  const int MAX_ATTEMPTS = 4;
+  const int BACKOFF_S[] = {2, 8, 30};
+  CURLcode res = CURLE_OK;
+  long http_code = 0;
+  char *error = NULL;
+  int attempt = 0;
+
+  while(attempt < MAX_ATTEMPTS)
+  {
+    if(attempt > 0)
+    {
+      // sleep in 1s slices so cancel is honoured promptly
+      const int wait_s = BACKOFF_S[MIN(attempt - 1, (int)(sizeof(BACKOFF_S)/sizeof(BACKOFF_S[0])) - 1)];
+      for(int i = 0; i < wait_s; i++)
+      {
+        if(dl->cancel_flag && g_atomic_int_get(dl->cancel_flag))
+        {
+          res = CURLE_ABORTED_BY_CALLBACK;
+          goto retry_done;
+        }
+        g_usleep(G_USEC_PER_SEC);
+      }
+      dt_print(DT_DEBUG_AI, "[ai_models] retry %d/%d", attempt + 1, MAX_ATTEMPTS);
+    }
+
+    curl_off_t resume_from = 0;
+    {
+      GStatBuf st;
+      if(g_stat(download_path, &st) == 0 && st.st_size > 0)
+        resume_from = (curl_off_t)st.st_size;
+    }
+
+    FILE *file = g_fopen(download_path, resume_from > 0 ? "ab" : "wb");
+    if(!file)
+    {
+      error = g_strdup_printf(_("failed to open %s"), download_path);
+      goto retry_done;
+    }
+    dl->file = file;
+    curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, resume_from);
+
+    res = curl_easy_perform(curl);
+    fclose(file);
+    dl->file = NULL;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
+    if(res == CURLE_ABORTED_BY_CALLBACK) break; // user cancelled
+
+    if(res == CURLE_OK && (http_code == 200 || http_code == 206))
+    {
+      // server returned full content despite our range request: the
+      // partial file is now appended to itself and corrupt
+      if(resume_from > 0 && http_code == 200)
+      {
+        dt_print(DT_DEBUG_AI, "[ai_models] server ignored range; discarding partial");
+        g_unlink(download_path);
+        attempt++;
+        continue;
+      }
+      break; // success
+    }
+
+    const gboolean retryable =
+         res == CURLE_OPERATION_TIMEDOUT
+      || res == CURLE_COULDNT_CONNECT
+      || res == CURLE_COULDNT_RESOLVE_HOST
+      || res == CURLE_RECV_ERROR
+      || res == CURLE_SEND_ERROR
+      || res == CURLE_PARTIAL_FILE
+      || (res == CURLE_OK && (http_code >= 500 || http_code == 429));
+    if(!retryable) break;
+    attempt++;
+  }
+
+retry_done:
+  curl_easy_cleanup(curl);
+
+  if(!error)
+  {
+    if(res == CURLE_ABORTED_BY_CALLBACK)
+      error = g_strdup(_("download cancelled"));
+    else if(res != CURLE_OK)
+      error = g_strdup_printf(_("download failed after %d attempts: %s"),
+                              attempt + 1, curl_easy_strerror(res));
+    else if(http_code != 200 && http_code != 206)
+      error = g_strdup_printf(_("http error: %ld"), http_code);
+  }
+
+  if(error)
+  {
+    // leave .part in place so the next attempt can resume from it
+    g_free(final_path);
+    g_free(download_path);
+    return error;
+  }
+
+  if(!_verify_checksum(download_path, checksum))
+  {
+    // fully downloaded but corrupt — delete so the next try starts fresh
+    g_unlink(download_path);
+    g_free(final_path);
+    g_free(download_path);
+    return g_strdup(_("checksum verification failed"));
+  }
+
+  // promote .part to its final name now that content is verified
+  if(g_rename(download_path, final_path) != 0)
+  {
+    g_unlink(download_path);
+    g_free(final_path);
+    g_free(download_path);
+    return g_strdup(_("failed to finalize downloaded file"));
+  }
+  g_free(download_path);
+
+  *path = final_path;
+  return NULL;
+}
+
+// fetch the .dtmodel archive of the latest compatible release of a github
+// repository and install it. returns an error message or NULL on success
+static char *_download_release_asset(dt_ai_download_data_t *dl,
+                                     const char *repository,
+                                     const char *asset,
+                                     const char *known_checksum)
+{
+  // validate repository format (must be "owner/repo" with safe characters)
+  if(!repository
+    || !g_regex_match_simple("^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$", repository, 0, 0))
+    return g_strdup(_("invalid repository format"));
+
+  {
+    char *ver = _get_darktable_version_prefix();
+    dt_print(DT_DEBUG_AI, "[ai_models] repository: %s", repository);
+    dt_print(DT_DEBUG_AI,
+             "[ai_models] darktable version: %s (full: %s)",
+             ver ? ver : "unknown", darktable_package_version);
+    g_free(ver);
+  }
+
+  // find the latest compatible release for this darktable version
+  char *release_error = NULL;
+  char *release_tag = _find_latest_compatible_release(repository, &release_error);
+  if(!release_tag)
+  {
+    if(release_error) return release_error;
+
+    char *dt_ver = _get_darktable_version_prefix();
+    char *err = g_strdup_printf(
+      _("no compatible ai model release found for darktable %s"),
+      dt_ver ? dt_ver : darktable_package_version);
+    g_free(dt_ver);
+    return err;
+  }
+
+  // fetch sha256 digest from github releases api if not already known
+  char *checksum = known_checksum && g_str_has_prefix(known_checksum, "sha256:")
+    ? g_strdup(known_checksum)
+    : _fetch_asset_digest(repository, release_tag, asset);
+  if(!checksum)
+  {
+    g_free(release_tag);
+    return g_strdup_printf(_("could not obtain checksum for %s — "
+                             "refusing to download without integrity verification"),
+                           asset);
+  }
+
+  char *url = g_strdup_printf(
+    "https://github.com/%s/releases/download/%s/%s",
+    repository,
+    release_tag,
+    asset);
+  g_free(release_tag);
+
+  char *archive = NULL;
+  char *error = _download_file(dl, url, checksum, asset, &archive);
+  g_free(url);
+  g_free(checksum);
+  if(error) return error;
+
+  // extract to models directory (zip already contains model_id folder).
+  // atomic: staging dir + rename, so a partial extract never leaves a
+  // half-written model_id directory that refresh_status would treat as
+  // DOWNLOADED.
+  if(!_extract_zip_atomic(archive, dl->registry->models_dir, dl->model_id))
+    error = g_strdup(_("failed to extract archive"));
+
+  // clean up downloaded zip
+  g_unlink(archive);
+  g_free(archive);
+  return error;
+}
+
 // synchronous download - returns error message or NULL on success
 char *dt_ai_models_download_sync(const char *model_id,
                                  dt_ai_progress_callback callback,
@@ -1916,116 +2167,6 @@ char *dt_ai_models_download_sync(const char *model_id,
                                                 : registry->repository);
   g_mutex_unlock(&registry->lock);
 
-// helper macro: set model status under lock and return error
-// uses _find_model_unlocked to avoid keeping a stale pointer
-#define SET_STATUS_AND_RETURN(status_val, err_expr)                                      \
-  do                                                                                     \
-  {                                                                                      \
-    g_mutex_lock(&registry->lock);                                                       \
-    dt_ai_model_t *_m = _find_model_unlocked(registry, model_id);                        \
-    if(_m)                                                                               \
-      _m->status = (status_val);                                                         \
-    g_mutex_unlock(&registry->lock);                                                     \
-    g_free(asset);                                                                       \
-    g_free(checksum_copy);                                                               \
-    g_free(repository);                                                                  \
-    return (err_expr);                                                                   \
-  } while(0)
-
-  // validate repository format (must be "owner/repo" with safe characters)
-  if(!repository
-    || !g_regex_match_simple("^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$", repository, 0, 0))
-  {
-    SET_STATUS_AND_RETURN(DT_AI_MODEL_ERROR, g_strdup(_("invalid repository format")));
-  }
-
-  {
-    char *ver = _get_darktable_version_prefix();
-    dt_print(DT_DEBUG_AI, "[ai_models] repository: %s", repository);
-    dt_print(DT_DEBUG_AI,
-             "[ai_models] darktable version: %s (full: %s)",
-             ver ? ver : "unknown", darktable_package_version);
-    g_free(ver);
-  }
-
-  // find the latest compatible release for this darktable version
-  char *release_error = NULL;
-  char *release_tag = _find_latest_compatible_release(repository, &release_error);
-  if(!release_tag)
-  {
-    if(release_error)
-    {
-      SET_STATUS_AND_RETURN(DT_AI_MODEL_ERROR, release_error);
-    }
-    else
-    {
-      char *dt_ver = _get_darktable_version_prefix();
-      char *err = g_strdup_printf(
-        _("no compatible ai model release found for darktable %s"),
-        dt_ver ? dt_ver : darktable_package_version);
-      g_free(dt_ver);
-      SET_STATUS_AND_RETURN(DT_AI_MODEL_ERROR, err);
-    }
-  }
-
-  // fetch sha256 digest from github releases api if not already known
-  if(!checksum_copy || !g_str_has_prefix(checksum_copy, "sha256:"))
-  {
-    g_free(checksum_copy);
-    checksum_copy = _fetch_asset_digest(repository, release_tag, asset);
-    if(!checksum_copy)
-    {
-      g_free(release_tag);
-
-      char *msg = g_strdup_printf(_("could not obtain checksum for %s — "
-                                    "refusing to download without integrity verification"),
-                                  asset);
-
-      SET_STATUS_AND_RETURN(DT_AI_MODEL_ERROR, msg);
-    }
-  }
-
-  // this string is about to name a file, and versions.json comes from a
-  // repository that need not be trusted
-  const char *digest = g_str_has_prefix(checksum_copy, "sha256:")
-    ? checksum_copy + strlen("sha256:")
-    : NULL;
-  if(!digest
-     || strspn(digest, "0123456789abcdefABCDEF") != 64
-     || digest[64])
-  {
-    g_free(release_tag);
-    SET_STATUS_AND_RETURN(
-      DT_AI_MODEL_ERROR,
-      g_strdup_printf(_("malformed checksum for %s"), asset));
-  }
-
-  // build github download url using local copies (not model pointer)
-  char *url = g_strdup_printf(
-    "https://github.com/%s/releases/download/%s/%s",
-    repository,
-    release_tag,
-    asset);
-  g_free(release_tag);
-
-  if(!url)
-  {
-    SET_STATUS_AND_RETURN(DT_AI_MODEL_ERROR, g_strdup(_("failed to build download url")));
-  }
-
-  dt_print(DT_DEBUG_AI, "[ai_models] downloading: %s", url);
-
-  // write to a .part temp file so interrupted transfers can resume from
-  // the partial bytes; rename to final path only on success.
-  // named for the content, not the asset: two repositories publish the
-  // same <id>.dtmodel, and so do two releases of one. resuming across them
-  // splices unrelated bytes into a file that then fails verification for
-  // no reason the user can act on
-  char *cache_name = g_strdup_printf("%s.dtmodel", digest);
-  char *final_path = g_build_filename(registry->cache_dir, cache_name, NULL);
-  g_free(cache_name);
-  char *download_path = g_strconcat(final_path, ".part", NULL);
-
   dt_ai_download_data_t dl = {
     .registry = registry,
     .model_id = (char *)model_id,
@@ -2034,184 +2175,20 @@ char *dt_ai_models_download_sync(const char *model_id,
     .file = NULL,
     .cancel_flag = cancel_flag};
 
-  CURL *curl = curl_easy_init();
-  if(!curl)
-  {
-    g_free(final_path);
-    g_free(download_path);
-    g_free(url);
-    SET_STATUS_AND_RETURN(
-      DT_AI_MODEL_ERROR,
-      g_strdup(_("failed to initialize download")));
-  }
-  dt_curl_init(curl, FALSE);
-
-  curl_easy_setopt(curl, CURLOPT_URL, url);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, _curl_write_callback);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &dl);
-  curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, _curl_progress_callback);
-  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &dl);
-  curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-  // cap connect at 15s (default 300s is far too long for a UI path)
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-  // stalled-transfer abort: < 1 KB/s for 60s -> CURLE_OPERATION_TIMEDOUT,
-  // caught by the retry loop. no overall CURLOPT_TIMEOUT: a slow but
-  // progressing transfer isn't broken
-  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
-
-  // retry with exponential backoff on transient failures; each attempt
-  // resumes from the .part file's current size via CURLOPT_RESUME_FROM_LARGE
-  const int MAX_ATTEMPTS = 4;
-  const int BACKOFF_S[] = {2, 8, 30};
-  CURLcode res = CURLE_OK;
-  long http_code = 0;
-  char *error = NULL;
-  int attempt = 0;
-
-  while(attempt < MAX_ATTEMPTS)
-  {
-    if(attempt > 0)
-    {
-      // sleep in 1s slices so cancel is honoured promptly
-      const int wait_s = BACKOFF_S[MIN(attempt - 1, (int)(sizeof(BACKOFF_S)/sizeof(BACKOFF_S[0])) - 1)];
-      for(int i = 0; i < wait_s; i++)
-      {
-        if(cancel_flag && g_atomic_int_get(cancel_flag))
-        {
-          res = CURLE_ABORTED_BY_CALLBACK;
-          goto retry_done;
-        }
-        g_usleep(G_USEC_PER_SEC);
-      }
-      dt_print(DT_DEBUG_AI, "[ai_models] retry %d/%d", attempt + 1, MAX_ATTEMPTS);
-    }
-
-    curl_off_t resume_from = 0;
-    {
-      GStatBuf st;
-      if(g_stat(download_path, &st) == 0 && st.st_size > 0)
-        resume_from = (curl_off_t)st.st_size;
-    }
-
-    FILE *file = g_fopen(download_path, resume_from > 0 ? "ab" : "wb");
-    if(!file)
-    {
-      error = g_strdup_printf(_("failed to open %s"), download_path);
-      goto retry_done;
-    }
-    dl.file = file;
-    curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, resume_from);
-
-    res = curl_easy_perform(curl);
-    fclose(file);
-    dl.file = NULL;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-
-    if(res == CURLE_ABORTED_BY_CALLBACK) break; // user cancelled
-
-    if(res == CURLE_OK && (http_code == 200 || http_code == 206))
-    {
-      // server returned full content despite our range request: the
-      // partial file is now appended to itself and corrupt
-      if(resume_from > 0 && http_code == 200)
-      {
-        dt_print(DT_DEBUG_AI, "[ai_models] server ignored range; discarding partial");
-        g_unlink(download_path);
-        attempt++;
-        continue;
-      }
-      break; // success
-    }
-
-    const gboolean retryable =
-         res == CURLE_OPERATION_TIMEDOUT
-      || res == CURLE_COULDNT_CONNECT
-      || res == CURLE_COULDNT_RESOLVE_HOST
-      || res == CURLE_RECV_ERROR
-      || res == CURLE_SEND_ERROR
-      || res == CURLE_PARTIAL_FILE
-      || (res == CURLE_OK && (http_code >= 500 || http_code == 429));
-    if(!retryable) break;
-    attempt++;
-  }
-
-retry_done:
-  curl_easy_cleanup(curl);
-  g_free(url);
-
-  if(!error)
-  {
-    if(res == CURLE_ABORTED_BY_CALLBACK)
-      error = g_strdup(_("download cancelled"));
-    else if(res != CURLE_OK)
-      error = g_strdup_printf(_("download failed after %d attempts: %s"),
-                              attempt + 1, curl_easy_strerror(res));
-    else if(http_code != 200 && http_code != 206)
-      error = g_strdup_printf(_("http error: %ld"), http_code);
-  }
+  char *error = _download_release_asset(&dl, repository, asset, checksum_copy);
+  g_free(asset);
+  g_free(checksum_copy);
 
   if(error)
   {
-    // leave .part in place so the next attempt can resume from it
-    g_free(final_path);
-    g_free(download_path);
-    SET_STATUS_AND_RETURN(DT_AI_MODEL_ERROR, error);
+    g_mutex_lock(&registry->lock);
+    // look it up again: the list can have been reloaded meanwhile
+    dt_ai_model_t *failed = _find_model_unlocked(registry, model_id);
+    if(failed) failed->status = DT_AI_MODEL_ERROR;
+    g_mutex_unlock(&registry->lock);
+    g_free(repository);
+    return error;
   }
-
-  // verify checksum if available (fetched from github api or stored in registry)
-  if(checksum_copy && g_str_has_prefix(checksum_copy, "sha256:"))
-  {
-    if(!_verify_checksum(download_path, checksum_copy))
-    {
-      // fully downloaded but corrupt — delete so the next try starts fresh
-      g_unlink(download_path);
-      g_free(final_path);
-      g_free(download_path);
-      SET_STATUS_AND_RETURN(
-        DT_AI_MODEL_ERROR,
-        g_strdup(_("checksum verification failed")));
-    }
-  }
-  else
-  {
-    // should not reach here — checksum is now required before download
-    g_unlink(download_path);
-    g_free(final_path);
-    g_free(download_path);
-    SET_STATUS_AND_RETURN(
-      DT_AI_MODEL_ERROR,
-      g_strdup_printf(_("no checksum available for %s — "
-                        "refusing to install without integrity verification"),
-                      asset));
-  }
-
-  // promote .part to its final name now that content is verified
-  if(g_rename(download_path, final_path) != 0)
-  {
-    g_unlink(download_path);
-    g_free(final_path);
-    g_free(download_path);
-    SET_STATUS_AND_RETURN(
-      DT_AI_MODEL_ERROR,
-      g_strdup(_("failed to finalize downloaded file")));
-  }
-  g_free(download_path);
-
-  // extract to models directory (zip already contains model_id folder).
-  // atomic: staging dir + rename, so a partial extract never leaves a
-  // half-written model_id directory that refresh_status would treat as
-  // DOWNLOADED.
-  if(!_extract_zip_atomic(final_path, registry->models_dir, model_id))
-  {
-    g_unlink(final_path);
-    g_free(final_path);
-    SET_STATUS_AND_RETURN(DT_AI_MODEL_ERROR, g_strdup(_("failed to extract archive")));
-  }
-
-  // clean up downloaded zip
-  g_unlink(final_path);
-  g_free(final_path);
 
   // invalidate before flipping status so the next session sees a fresh
   // compile, not a stale artifact from the previous model file
@@ -2240,11 +2217,7 @@ retry_done:
   if(callback)
     callback(model_id, 1.0, user_data);
 
-  g_free(asset);
-  g_free(checksum_copy);
   g_free(repository);
-
-#undef SET_STATUS_AND_RETURN
 
   return NULL; // success
 }

@@ -541,6 +541,10 @@ changes (where available).
   installed this way remember where they came from and are included in
   the update check.
 
+- The Depth Pro depth models can now be downloaded in the AI
+  preferences. They come from Hugging Face, and darktable shows their
+  source, size and license before downloading.
+
 - Added a preference to disable automatic AI model update checks,
   with a manual check button for when it is off.
 

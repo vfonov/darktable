@@ -115,15 +115,22 @@ provider splits them into 487 partitions and runs out of memory: on a
 for it and killed it, also with 512 px tiles. In MLProgram format CoreML
 refuses them ("unbounded dimension").
 
-On macOS (or with `--coreml`) the installer therefore also writes
-`model_coreml.onnx`: the input fixed at 1024x1024, then simplified with
-onnxslim, which folds the shape arithmetic. CoreML runs that in 4
-partitions, in MLProgram format, at 5.2 s per 1024 px tile for dpdd-l
-on a 32 GB Mac (8.5 GB in Activity Monitor). This needs the Python
-modules `onnx` and `onnxslim`, from `COREML_PYTHON` (default `python3`;
-onnx has no wheels for the newest Python, a 3.12 virtualenv works). The
-int8 models get no copy. The copy computes the same as `model.onnx`
-(max difference 0 on CUDA).
+`make_coreml_copy.py` therefore makes a copy of each export with the
+input fixed at 1024x1024, simplified with onnxslim, which folds the
+shape arithmetic. CoreML runs that in 4 partitions, in MLProgram
+format, at 5.2 s per 1024 px tile for dpdd-l on a 32 GB Mac (8.5 GB in
+Activity Monitor). The copies are made once, wherever onnx and onnxslim
+are installed, and kept next to the exports:
+
+    tools/deblur/make_coreml_copy.py \
+        models/lakdnet/train_on_dpdd_l/lakdnet_train_on_dpdd_l_fp32.onnx \
+        models/lakdnet/train_on_dpdd_l/lakdnet_train_on_dpdd_l_fp32_coreml1024.onnx
+
+They compute the same as the exports (max difference 0 on CUDA, all
+fp32 and fp16 checkpoints). The int8 exports have none. On macOS (or
+with `--coreml`) the installer installs a model's copy as
+`model_coreml.onnx`, for the models named on its command line only,
+copied or symlinked like `model.onnx`; it converts nothing itself.
 
 config.json then has:
 
@@ -142,7 +149,7 @@ differs from `model.onnx` by 3 on average where deblur changes it by
 134. The fixed copy brings nothing on the CPU or CUDA (same speed, 60%
 more memory on the CPU), so those keep `model.onnx`.
 
-Without a copy (int8, `--no-coreml`, or onnx/onnxslim missing),
+Without a copy (int8, `--no-coreml`, or none next to the export),
 config.json gets `"skip_providers": ["CoreML"]` instead: ONNX Runtime's
 CPU provider runs the model on macOS. Unlike `cpu_only`, which keeps
 CoreML on its CPU compute units, a skipped provider never loads the

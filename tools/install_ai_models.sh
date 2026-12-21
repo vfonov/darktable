@@ -33,7 +33,6 @@
 #   LAKDNET_MODELS  LaKDNet exports, ':'-separated (models/lakdnet)
 #   DEPTHPRO_SRC    Depth Pro download directory (models/depthpro-onnx)
 #   UNIDEPTH_SRC    UniDepth exports (models/unidepth-v2)
-#   COREML_PYTHON   Python with onnx and onnxslim, for the CoreML copy
 #
 # written for bash 3.2 and BSD tools as well (macOS)
 

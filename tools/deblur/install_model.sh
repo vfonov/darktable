@@ -17,11 +17,12 @@
 # ~/.local/share/darktable/models, darktable's default when
 # plugins/ai/models_path is empty) and touches no darktablerc.
 # --copy copies the ONNX file instead of symlinking it.
-# --coreml also writes model_coreml.onnx, a copy fixed at 1024x1024 px
-# that ONNX Runtime's CoreML provider can run (default on macOS, not for
-# the int8 models); --no-coreml does not. it needs the Python modules
-# onnx and onnxslim, in COREML_PYTHON (default python3). without the
-# copy, darktable keeps the model off CoreML
+# --coreml also installs model_coreml.onnx, a copy of the model fixed at
+# 1024x1024 px that ONNX Runtime's CoreML provider can run (default on
+# macOS); --no-coreml does not. the copy comes from the export directory,
+# lakdnet_<checkpoint>_<precision>_coreml1024.onnx, made beforehand with
+# make_coreml_copy.py (none for int8). without it, darktable keeps the
+# model off CoreML
 #
 # MODEL (model id deblur-lakdnet-MODEL):
 #   lfdpdd-s        train_on_lfdpdd_s fp32 (runner-up: faster, smaller)
@@ -48,7 +49,6 @@
 #                   order for each checkpoint (default models/lakdnet,
 #                   relative to the top of the darktable source tree, two
 #                   levels above this script)
-#   COREML_PYTHON   Python with onnx and onnxslim for --coreml
 
 set -euo pipefail
 
@@ -60,7 +60,6 @@ ACTIVE=0
 MODELS_ONLY=
 COREML=0
 [ "$(uname)" = Darwin ] && COREML=1
-COREML_PYTHON=${COREML_PYTHON:-python3}
 COREML_TILE=1024
 
 die() { echo "install_model.sh: $*" >&2; exit 1; }
@@ -200,29 +199,15 @@ with open(os.path.join(d, "config.json"), "w") as f:
     f.write("\n")
 PY
   coreml_made=0
-  if [ $COREML = 1 ] && [ "$prec" != int8 ]; then
-    if "$COREML_PYTHON" - "$d/model.onnx" "$d/model_coreml.onnx" $COREML_TILE <<'PY'
-# fix the dynamic height and width of the input, then let onnxslim fold
-# the shape arithmetic that depended on them: CoreML builds the result
-# in 4 partitions instead of 487, and runs it in MLProgram format
-import sys
-try:
-    import onnx, onnxslim
-except ImportError as e:
-    sys.exit(f"install_model.sh: no CoreML copy, {e} (set COREML_PYTHON)")
-src, dst, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
-m = onnx.load(src)
-names = {d.dim_param for d in m.graph.input[0].type.tensor_type.shape.dim[2:]}
-for vi in list(m.graph.input) + list(m.graph.output) + list(m.graph.value_info):
-    for d in vi.type.tensor_type.shape.dim:
-        if d.dim_param and d.dim_param in names:
-            d.dim_value = size
-onnx.save(onnxslim.slim(m), dst)
-PY
-    then
+  if [ $COREML = 1 ]; then
+    cm="$(dirname "$meta")/lakdnet_${ckpt}_${prec}_coreml$COREML_TILE.onnx"
+    if [ -f "$cm" ]; then
+      if [ $COPY = 1 ]; then cp "$cm" "$d/model_coreml.onnx"
+      else ln -s "$(abspath "$cm")" "$d/model_coreml.onnx"; fi
       coreml_made=1
     else
-      rm -f "$d/model_coreml.onnx"
+      echo "install_model.sh: $id: no CoreML copy ($(basename "$cm"), see make_coreml_copy.py)," \
+           "it runs on the CPU on macOS" >&2
     fi
   fi
   python3 - "$d/config.json" $coreml_made $COREML_TILE <<'PY'

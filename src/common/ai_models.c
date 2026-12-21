@@ -91,6 +91,26 @@ static int _version_compare(const char *a, const char *b)
   return 0;
 }
 
+static void _model_file_free(gpointer data)
+{
+  dt_ai_model_file_t *file = (dt_ai_model_file_t *)data;
+  g_free(file->url);
+  g_free(file->name);
+  g_free(file->checksum);
+  g_free(file);
+}
+
+static gpointer _model_file_copy(gconstpointer src, gpointer user_data)
+{
+  const dt_ai_model_file_t *file = (const dt_ai_model_file_t *)src;
+  dt_ai_model_file_t *copy = g_new0(dt_ai_model_file_t, 1);
+  copy->url = g_strdup(file->url);
+  copy->name = g_strdup(file->name);
+  copy->checksum = g_strdup(file->checksum);
+  copy->size = file->size;
+  return copy;
+}
+
 static void _model_free(dt_ai_model_t *model)
 {
   if(!model)
@@ -106,6 +126,9 @@ static void _model_free(dt_ai_model_t *model)
   g_free(model->min_version);
   g_free(model->spatial_dim_h);
   g_free(model->spatial_dim_w);
+  g_list_free_full(model->files, _model_file_free);
+  g_free(model->files_host);
+  g_free(model->config);
   g_free(model);
 }
 
@@ -125,6 +148,9 @@ static dt_ai_model_t *_model_copy(const dt_ai_model_t *src)
   copy->min_version = g_strdup(src->min_version);
   copy->spatial_dim_h = g_strdup(src->spatial_dim_h);
   copy->spatial_dim_w = g_strdup(src->spatial_dim_w);
+  copy->files = g_list_copy_deep(src->files, _model_file_copy, NULL);
+  copy->files_host = g_strdup(src->files_host);
+  copy->config = g_strdup(src->config);
   copy->is_default = src->is_default;
   copy->from_catalog = src->from_catalog;
   copy->from_file = src->from_file;
@@ -544,6 +570,73 @@ void dt_ai_models_init_lazy(void)
   dt_ai_models_load_registry();
 }
 
+// validate that a model_id is a plain directory name with no path separators
+// or ".." components that could escape the models directory
+static gboolean _valid_model_id(const char *model_id);
+
+// a string member, or NULL when it is missing or of another type
+static const char *_json_string(JsonObject *obj, const char *key)
+{
+  JsonNode *node = json_object_get_member(obj, key);
+  return node && json_node_get_value_type(node) == G_TYPE_STRING
+    ? json_node_get_string(node) : NULL;
+}
+
+// a model that is published as plain files rather than as a .dtmodel
+// archive lists them in its catalog entry, along with the config.json to
+// write next to them. returns FALSE when any of it is unusable
+static gboolean _parse_model_files(JsonObject *obj, dt_ai_model_t *model)
+{
+  JsonNode *files_node = json_object_get_member(obj, "files");
+  JsonNode *config_node = json_object_get_member(obj, "config");
+  if(!JSON_NODE_HOLDS_ARRAY(files_node)
+     || !config_node || !JSON_NODE_HOLDS_OBJECT(config_node)
+     || !_valid_model_id(model->id)
+     || g_strcmp0(_json_string(json_node_get_object(config_node), "id"),
+                  model->id))
+    return FALSE;
+
+  JsonArray *files = json_node_get_array(files_node);
+  const guint count = json_array_get_length(files);
+  for(guint i = 0; i < count; i++)
+  {
+    JsonNode *node = json_array_get_element(files, i);
+    if(!JSON_NODE_HOLDS_OBJECT(node)) return FALSE;
+    JsonObject *f = json_node_get_object(node);
+
+    const char *url = _json_string(f, "url");
+    const char *name = _json_string(f, "name");
+    const char *checksum = _json_string(f, "sha256");
+    const gint64 size = json_object_get_int_member_with_default(f, "size", 0);
+
+    // a commit id in the address, not a branch: the files behind it can
+    // not change, so the checksum here stays the right one
+    GMatchInfo *match = NULL;
+    GRegex *regex = g_regex_new("^https://(huggingface\\.co/[\\w-][\\w.-]*/[\\w-][\\w.-]*)"
+                                "/resolve/[0-9a-f]{40}/[\\w./-]+$", 0, 0, NULL);
+    const gboolean valid = url && g_regex_match(regex, url, 0, &match)
+      && !strstr(url, "..")
+      && _valid_model_id(name) && strcmp(name, "config.json")
+      && checksum && size > 0;
+    if(valid)
+    {
+      dt_ai_model_file_t *file = g_new0(dt_ai_model_file_t, 1);
+      file->url = g_strdup(url);
+      file->name = g_strdup(name);
+      file->checksum = g_strdup_printf("sha256:%s", checksum);
+      file->size = size;
+      model->files = g_list_append(model->files, file);
+      if(!model->files_host) model->files_host = g_match_info_fetch(match, 1);
+    }
+    if(match) g_match_info_free(match);
+    g_regex_unref(regex);
+    if(!valid) return FALSE;
+  }
+
+  model->config = json_to_string(config_node, TRUE);
+  return model->files != NULL;
+}
+
 static dt_ai_model_t *_parse_model_json(JsonObject *obj)
 {
   if(!json_object_has_member(obj, "id") || !json_object_has_member(obj, "name"))
@@ -561,6 +654,14 @@ static dt_ai_model_t *_parse_model_json(JsonObject *obj)
     model->min_version = g_strdup(json_object_get_string_member(obj, "min_version"));
   if(json_object_has_member(obj, "default"))
     model->is_default = json_object_get_boolean_member(obj, "default");
+
+  if(json_object_has_member(obj, "files") && !_parse_model_files(obj, model))
+  {
+    dt_print(DT_DEBUG_ALWAYS,
+             "[ai_models] invalid file list for %s, model ignored", model->id);
+    _model_free(model);
+    return NULL;
+  }
 
   return model;
 }
@@ -681,10 +782,6 @@ static char *_origin_conf_key(const char *model_id)
 {
   return g_strdup_printf("%s%s/repository", CONF_MODEL_ENABLED_PREFIX, model_id);
 }
-
-// validate that a model_id is a plain directory name with no path separators
-// or ".." components that could escape the models directory
-static gboolean _valid_model_id(const char *model_id);
 
 // the key holds either an "owner/repo" or this word. a repository always
 // contains a slash, so the two can never be read for one another
@@ -1072,6 +1169,10 @@ static void _apply_updates(dt_ai_updates_t *upd)
                                           : upd->default_repository;
     if(g_strcmp0(owner, upd->repository) != 0) continue;
 
+    // no github release publishes these; a new version of one comes with a
+    // new catalog, which raises its min_version
+    if(model->files && !model->repository) continue;
+
     if(!json_object_has_member(models_obj, model->id)) continue;
 
     JsonNode *m_node = json_object_get_member(models_obj, model->id);
@@ -1392,6 +1493,8 @@ typedef struct dt_ai_download_data_t
   gpointer user_data;
   FILE *file;
   const gboolean *cancel_flag; // optional: set to non-NULL to enable cancellation
+  gint64 total_size;  // all files of the model, 0 if not known in advance
+  gint64 done_size;   // of which this much was there before this transfer
 } dt_ai_download_data_t;
 
 static size_t _curl_write_callback(void *ptr,
@@ -1415,9 +1518,11 @@ static int _curl_progress_callback(void *clientp,
   if(dl->cancel_flag && g_atomic_int_get(dl->cancel_flag))
     return 1; // non-zero aborts the transfer
 
-  if(dltotal > 0)
+  if(dl->total_size > 0 || dltotal > 0)
   {
-    double progress = (double)dlnow / (double)dltotal;
+    const double progress = dl->total_size > 0
+      ? MIN((double)(dl->done_size + dlnow) / (double)dl->total_size, 1.0)
+      : (double)dlnow / (double)dltotal;
 
     // update model progress under lock
     g_mutex_lock(&dl->registry->lock);
@@ -1863,10 +1968,11 @@ static const char *_pick_fallback_active_unlocked(dt_ai_registry_t *registry,
 // download `url` into the cache directory and verify it against `checksum`
 // ("sha256:<hex>"). `what` names the file in error messages. returns an error
 // message, or NULL with the path of the verified file in `path`; the caller
-// owns both the string and the file
+// owns both the string and the file. `size` is the expected size, or 0
 static char *_download_file(dt_ai_download_data_t *dl,
                             const char *url,
                             const char *checksum,
+                            const gint64 size,
                             const char *what,
                             char **path)
 {
@@ -1892,6 +1998,19 @@ static char *_download_file(dt_ai_download_data_t *dl,
   char *final_path = g_build_filename(dl->registry->cache_dir, cache_name, NULL);
   g_free(cache_name);
   char *download_path = g_strconcat(final_path, ".part", NULL);
+  const gint64 done_before = dl->done_size;
+
+  // left by an attempt that failed on a later file of the same model
+  if(size > 0 && g_file_test(final_path, G_FILE_TEST_EXISTS))
+  {
+    if(_verify_checksum(final_path, checksum))
+    {
+      g_free(download_path);
+      *path = final_path;
+      return NULL;
+    }
+    g_unlink(final_path);
+  }
 
   CURL *curl = curl_easy_init();
   if(!curl)
@@ -1950,6 +2069,16 @@ static char *_download_file(dt_ai_download_data_t *dl,
         resume_from = (curl_off_t)st.st_size;
     }
 
+    // all of it is here already, only the verification was interrupted. a
+    // range request past the end of the file would be refused
+    if(size > 0 && resume_from >= size)
+    {
+      res = CURLE_OK;
+      http_code = 200;
+      break;
+    }
+    dl->done_size = done_before + resume_from;
+
     FILE *file = g_fopen(download_path, resume_from > 0 ? "ab" : "wb");
     if(!file)
     {
@@ -1993,6 +2122,7 @@ static char *_download_file(dt_ai_download_data_t *dl,
   }
 
 retry_done:
+  dl->done_size = done_before;
   curl_easy_cleanup(curl);
 
   if(!error)
@@ -2093,7 +2223,7 @@ static char *_download_release_asset(dt_ai_download_data_t *dl,
   g_free(release_tag);
 
   char *archive = NULL;
-  char *error = _download_file(dl, url, checksum, asset, &archive);
+  char *error = _download_file(dl, url, checksum, 0, asset, &archive);
   g_free(url);
   g_free(checksum);
   if(error) return error;
@@ -2108,6 +2238,101 @@ static char *_download_release_asset(dt_ai_download_data_t *dl,
   // clean up downloaded zip
   g_unlink(archive);
   g_free(archive);
+  return error;
+}
+
+// move the downloaded files of a model into place together with its
+// config.json, by way of a staging directory: see _extract_zip_atomic()
+static gboolean _install_files_atomic(const char *dest_root,
+                                      const char *model_id,
+                                      const GList *files,
+                                      const GList *paths,
+                                      const char *config)
+{
+  gchar *staging
+    = g_strdup_printf("%s%s.staging.XXXXXX", dest_root, G_DIR_SEPARATOR_S);
+  if(!g_mkdtemp_full(staging, 0755))
+  {
+    dt_print(DT_DEBUG_AI,
+             "[ai_models] failed to create staging dir under %s", dest_root);
+    g_free(staging);
+    return FALSE;
+  }
+
+  GError *error = NULL;
+  gboolean ok = TRUE;
+  for(; ok && files && paths; files = files->next, paths = paths->next)
+  {
+    const dt_ai_model_file_t *file = (const dt_ai_model_file_t *)files->data;
+    gchar *staged = g_build_filename(staging, file->name, NULL);
+    // not g_rename(): the cache can be on another filesystem
+    GFile *from = g_file_new_for_path((const char *)paths->data);
+    GFile *to = g_file_new_for_path(staged);
+    ok = g_file_move(from, to, G_FILE_COPY_NONE, NULL, NULL, NULL, &error);
+    g_object_unref(from);
+    g_object_unref(to);
+    g_free(staged);
+  }
+
+  if(ok)
+  {
+    gchar *config_path = g_build_filename(staging, "config.json", NULL);
+    ok = g_file_set_contents(config_path, config, -1, &error);
+    g_free(config_path);
+  }
+
+  if(ok)
+  {
+    gchar *final_path = g_build_filename(dest_root, model_id, NULL);
+    if(g_file_test(final_path, G_FILE_TEST_EXISTS))
+      _rmdir_recursive(final_path);
+    ok = g_rename(staging, final_path) == 0;
+    g_free(final_path);
+  }
+
+  if(!ok)
+  {
+    dt_print(DT_DEBUG_AI, "[ai_models] failed to install the files of %s: %s",
+             model_id, error ? error->message : g_strerror(errno));
+    _rmdir_recursive(staging);
+  }
+  g_clear_error(&error);
+  g_free(staging);
+  return ok;
+}
+
+// fetch the files a catalog entry lists and install them. returns an error
+// message or NULL on success
+static char *_download_model_files(dt_ai_download_data_t *dl,
+                                   const GList *files,
+                                   const char *config)
+{
+  for(const GList *l = files; l; l = g_list_next(l))
+    dl->total_size += ((const dt_ai_model_file_t *)l->data)->size;
+
+  char *error = NULL;
+  GList *paths = NULL;
+  for(const GList *l = files; l && !error; l = g_list_next(l))
+  {
+    const dt_ai_model_file_t *file = (const dt_ai_model_file_t *)l->data;
+    char *path = NULL;
+    error = _download_file(dl, file->url, file->checksum, file->size,
+                           file->name, &path);
+    if(!error) paths = g_list_append(paths, path);
+    dl->done_size += file->size;
+  }
+
+  if(!error && !_install_files_atomic(dl->registry->models_dir, dl->model_id,
+                                      files, paths, config))
+  {
+    error = g_strdup(_("failed to install the downloaded files"));
+    for(const GList *l = paths; l; l = g_list_next(l))
+      g_unlink((const char *)l->data);
+  }
+
+  // after an error the files that did arrive stay in the cache under their
+  // checksum, and the next attempt picks them up
+  g_list_free_full(paths, g_free);
   return error;
 }
 
@@ -2167,6 +2392,10 @@ char *dt_ai_models_download_sync(const char *model_id,
   const gboolean has_own_repository = model->repository != NULL;
   char *repository = g_strdup(model->repository ? model->repository
                                                 : registry->repository);
+  // a copy the user installed from a repository is updated from there
+  GList *files = has_own_repository
+    ? NULL : g_list_copy_deep(model->files, _model_file_copy, NULL);
+  char *config = g_strdup(model->config);
   g_mutex_unlock(&registry->lock);
 
   dt_ai_download_data_t dl = {
@@ -2177,9 +2406,13 @@ char *dt_ai_models_download_sync(const char *model_id,
     .file = NULL,
     .cancel_flag = cancel_flag};
 
-  char *error = _download_release_asset(&dl, repository, asset, checksum_copy);
+  char *error = files
+    ? _download_model_files(&dl, files, config)
+    : _download_release_asset(&dl, repository, asset, checksum_copy);
   g_free(asset);
   g_free(checksum_copy);
+  g_list_free_full(files, _model_file_free);
+  g_free(config);
 
   if(error)
   {
@@ -2965,28 +3198,9 @@ static char *_card_str(JsonObject *obj, const char *key)
   return (val && val[0]) ? g_strdup(val) : NULL;
 }
 
-dt_ai_model_card_t *dt_ai_models_get_card(const char *model_id)
+// takes ownership of `parser`
+static dt_ai_model_card_t *_parse_card(JsonParser *parser)
 {
-  char *model_path = dt_ai_models_get_path(model_id);
-  if(!model_path)
-  {
-    dt_print(DT_DEBUG_AI,
-             "[ai_models] model card: %s not on disk", model_id);
-    return NULL;
-  }
-
-  char *config_path = g_build_filename(model_path, "config.json", NULL);
-  g_free(model_path);
-
-  JsonParser *parser = json_parser_new();
-  if(!json_parser_load_from_file(parser, config_path, NULL))
-  {
-    g_free(config_path);
-    g_object_unref(parser);
-    return NULL;
-  }
-  g_free(config_path);
-
   JsonNode *root = json_parser_get_root(parser);
   if(!root || !JSON_NODE_HOLDS_OBJECT(root))
   {
@@ -3021,6 +3235,44 @@ dt_ai_model_card_t *dt_ai_models_get_card(const char *model_id)
 
   g_object_unref(parser);
   return card;
+}
+
+dt_ai_model_card_t *dt_ai_models_get_card(const char *model_id)
+{
+  char *model_path = dt_ai_models_get_path(model_id);
+  if(!model_path)
+  {
+    dt_print(DT_DEBUG_AI,
+             "[ai_models] model card: %s not on disk", model_id);
+    return NULL;
+  }
+
+  char *config_path = g_build_filename(model_path, "config.json", NULL);
+  g_free(model_path);
+
+  JsonParser *parser = json_parser_new();
+  if(!json_parser_load_from_file(parser, config_path, NULL))
+  {
+    g_free(config_path);
+    g_object_unref(parser);
+    return NULL;
+  }
+  g_free(config_path);
+
+  return _parse_card(parser);
+}
+
+dt_ai_model_card_t *dt_ai_model_get_catalog_card(const dt_ai_model_t *model)
+{
+  if(!model || !model->config) return NULL;
+
+  JsonParser *parser = json_parser_new();
+  if(!json_parser_load_from_data(parser, model->config, -1, NULL))
+  {
+    g_object_unref(parser);
+    return NULL;
+  }
+  return _parse_card(parser);
 }
 
 void dt_ai_model_card_free(dt_ai_model_card_t *card)

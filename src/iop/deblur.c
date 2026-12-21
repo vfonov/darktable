@@ -133,7 +133,8 @@ typedef struct dt_iop_deblur_global_data_t
 
 typedef struct dt_iop_deblur_gui_data_t
 {
-  GtkWidget *compute, *status;
+  GtkWidget *model, *compute, *status;
+  gchar *model_ids; // the ids listed in model, joined
 } dt_iop_deblur_gui_data_t;
 
 const char *name()
@@ -894,7 +895,7 @@ static void _update_status(dt_iop_module_t *self)
     const gboolean other = active && active[0] && strcmp(active, e->model_id);
     status = g_strdup_printf(_("%s, %.0f s%s%s"), e->model_id, e->seconds,
                              stale ? _("\nout of date (the image changed before this module): recompute") : "",
-                             other ? _("\nrecompute to use the model selected in preferences") : "");
+                             other ? _("\nrecompute to use the selected model") : "");
   }
   gtk_label_set_text(GTK_LABEL(g->status), status);
   g_free(status);
@@ -933,8 +934,78 @@ static void _compute_clicked(GtkButton *button, dt_iop_module_t *self)
   _update_status(self);
 }
 
+// list the installed deblur models; the choice is the active model of the
+// task, shared with preferences > AI and the deblur tab of neural restore
+// (not a parameter: an edit does not name a model another machine may lack)
+static void _models_populate(dt_iop_module_t *self)
+{
+  dt_iop_deblur_gui_data_t *g = self->gui_data;
+  char *active = dt_ai_models_get_active_for_task(TASK);
+  GPtrArray *ids = g_ptr_array_new_with_free_func(g_free);
+  GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+  int sel = -1;
+  const int count = dt_ai_models_get_count();
+  for(int i = 0; i < count; i++)
+  {
+    dt_ai_model_t *m = dt_ai_models_get_by_index(i);
+    if(m && m->task && !strcmp(m->task, TASK)
+       && (m->status == DT_AI_MODEL_DOWNLOADED || m->status == DT_AI_MODEL_UPDATE_AVAILABLE))
+    {
+      if(!g_strcmp0(m->id, active)) sel = ids->len;
+      g_ptr_array_add(ids, g_strdup(m->id));
+      g_ptr_array_add(names, g_strdup(m->name && m->name[0] ? m->name : m->id));
+    }
+    dt_ai_model_free(m);
+  }
+  g_ptr_array_add(ids, NULL);
+  gchar *key = g_strjoinv("\n", (gchar **)ids->pdata);
+  const int n = ids->len - 1;
+
+  ++darktable.gui->reset;
+  // a choice made in this combobox comes back through
+  // DT_SIGNAL_AI_MODELS_CHANGED while its popup is open: clearing the
+  // entries then crashes the popup, so with the same models only the
+  // selection moves
+  if(sel >= 0 && !g_strcmp0(key, g->model_ids))
+    dt_bauhaus_combobox_set(g->model, sel);
+  else
+  {
+    dt_bauhaus_combobox_clear(g->model);
+    for(int i = 0; i < n; i++)
+      dt_bauhaus_combobox_add_full(g->model, names->pdata[i], DT_BAUHAUS_COMBOBOX_ALIGN_LEFT,
+                                   g_strdup(ids->pdata[i]), g_free, TRUE);
+    // no active model, or one that is not installed: say so rather than
+    // show the first entry as if it were in use
+    if(sel < 0)
+      dt_bauhaus_combobox_add_full(g->model, n ? _("none selected") : _("none installed"),
+                                   DT_BAUHAUS_COMBOBOX_ALIGN_LEFT, NULL, NULL, FALSE);
+    dt_bauhaus_combobox_set(g->model, sel < 0 ? n : sel);
+    gtk_widget_set_sensitive(g->model, n > 0);
+    g_free(g->model_ids);
+    g->model_ids = key;
+    key = NULL;
+  }
+  --darktable.gui->reset;
+  g_free(key);
+  g_ptr_array_free(ids, TRUE);
+  g_ptr_array_free(names, TRUE);
+  g_free(active);
+}
+
+static void _model_changed(GtkWidget *widget, dt_iop_module_t *self)
+{
+  if(darktable.gui->reset) return;
+  const char *id = dt_bauhaus_combobox_get_data(widget);
+  if(!id) return;
+  dt_ai_models_set_active_for_task(TASK, id);
+  // preferences > AI, neural restore and other instances follow; this
+  // module updates in _ai_models_changed()
+  DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_AI_MODELS_CHANGED);
+}
+
 void gui_update(dt_iop_module_t *self)
 {
+  _models_populate(self);
   _update_status(self);
 }
 
@@ -945,7 +1016,9 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 
 void gui_focus(dt_iop_module_t *self, gboolean in)
 {
-  if(in) _update_status(self);
+  if(!in) return;
+  _models_populate(self);
+  _update_status(self);
 }
 
 static void _history_changed(gpointer instance, dt_iop_module_t *self)
@@ -956,7 +1029,8 @@ static void _history_changed(gpointer instance, dt_iop_module_t *self)
 
 static void _ai_models_changed(gpointer instance, dt_iop_module_t *self)
 {
-  // a model chosen in preferences > AI is named in the status at once
+  // a model chosen or installed elsewhere shows at once
+  _models_populate(self);
   _update_status(self);
 }
 
@@ -965,9 +1039,17 @@ void gui_init(dt_iop_module_t *self)
   dt_iop_deblur_gui_data_t *g = IOP_GUI_ALLOC(deblur);
   self->widget = dt_gui_vbox();
 
+  g->model = dt_bauhaus_combobox_new(self);
+  dt_bauhaus_widget_set_label(g->model, NULL, N_("deblur model"));
+  gtk_widget_set_tooltip_text(g->model, _("the model the next deblur uses, for every image; the same\n"
+                                          "choice as in preferences > AI and in neural restore.\n"
+                                          "install models in preferences > AI"));
+  g_signal_connect(G_OBJECT(g->model), "value-changed", G_CALLBACK(_model_changed), self);
+  dt_gui_box_add(self->widget, g->model);
+
   g->compute = dt_iop_button_new(self, N_("deblur"), G_CALLBACK(_compute_clicked), FALSE, 0, 0, NULL, 0,
                                  self->widget);
-  gtk_widget_set_tooltip_text(g->compute, _("run the deblur model selected in preferences > AI on the\n"
+  gtk_widget_set_tooltip_text(g->compute, _("run the selected deblur model on the\n"
                                             "whole image; runs in the background and can take many\n"
                                             "minutes without a GPU. the result is kept next to the image"));
   // a multi-line label that wraps to the panel width, as in depthfocus.c
@@ -986,6 +1068,12 @@ void gui_init(dt_iop_module_t *self)
 
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_HISTORY_CHANGE, _history_changed);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_AI_MODELS_CHANGED, _ai_models_changed);
+}
+
+void gui_cleanup(dt_iop_module_t *self)
+{
+  dt_iop_deblur_gui_data_t *g = self->gui_data;
+  g_free(g->model_ids);
 }
 
 // clang-format off

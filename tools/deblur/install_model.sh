@@ -17,6 +17,11 @@
 # ~/.local/share/darktable/models, darktable's default when
 # plugins/ai/models_path is empty) and touches no darktablerc.
 # --copy copies the ONNX file instead of symlinking it.
+# --coreml also writes model_coreml.onnx, a copy fixed at 1024x1024 px
+# that ONNX Runtime's CoreML provider can run (default on macOS, not for
+# the int8 models); --no-coreml does not. it needs the Python modules
+# onnx and onnxslim, in COREML_PYTHON (default python3). without the
+# copy, darktable keeps the model off CoreML
 #
 # MODEL (model id deblur-lakdnet-MODEL):
 #   lfdpdd-s        train_on_lfdpdd_s fp32 (runner-up: faster, smaller)
@@ -43,6 +48,7 @@
 #                   order for each checkpoint (default models/lakdnet,
 #                   relative to the top of the darktable source tree, two
 #                   levels above this script)
+#   COREML_PYTHON   Python with onnx and onnxslim for --coreml
 
 set -euo pipefail
 
@@ -52,6 +58,10 @@ LAKDNET_MODELS=${LAKDNET_MODELS:-$ROOT/models/lakdnet}
 COPY=0
 ACTIVE=0
 MODELS_ONLY=
+COREML=0
+[ "$(uname)" = Darwin ] && COREML=1
+COREML_PYTHON=${COREML_PYTHON:-python3}
+COREML_TILE=1024
 
 die() { echo "install_model.sh: $*" >&2; exit 1; }
 # absolute path with symlinks resolved, the target need not exist
@@ -64,6 +74,8 @@ while [ $# -gt 0 ]; do
     --models-dir) MODELS_ONLY=$2; shift 2 ;;
     --copy) COPY=1; shift ;;
     --active) ACTIVE=1; shift ;;
+    --coreml) COREML=1; shift ;;
+    --no-coreml) COREML=0; shift ;;
     -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
     -*) die "unknown option $1" ;;
     *) args+=("$1"); shift ;;
@@ -112,6 +124,7 @@ for m in "${models[@]}"; do
   id=deblur-lakdnet-$m
   d="$MODELS_DIR/$id"
   mkdir -p "$d"
+  rm -f "$d/model_coreml.onnx"
   python3 - "$meta" "$prec" "$id" "$d" "$COPY" <<'PY'
 import json, os, shutil, sys
 meta_path, prec, model_id, d, copy = sys.argv[1:6]
@@ -186,7 +199,54 @@ with open(os.path.join(d, "config.json"), "w") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
 PY
-  echo "installed $id in $d"
+  coreml_made=0
+  if [ $COREML = 1 ] && [ "$prec" != int8 ]; then
+    if "$COREML_PYTHON" - "$d/model.onnx" "$d/model_coreml.onnx" $COREML_TILE <<'PY'
+# fix the dynamic height and width of the input, then let onnxslim fold
+# the shape arithmetic that depended on them: CoreML builds the result
+# in 4 partitions instead of 487, and runs it in MLProgram format
+import sys
+try:
+    import onnx, onnxslim
+except ImportError as e:
+    sys.exit(f"install_model.sh: no CoreML copy, {e} (set COREML_PYTHON)")
+src, dst, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+m = onnx.load(src)
+names = {d.dim_param for d in m.graph.input[0].type.tensor_type.shape.dim[2:]}
+for vi in list(m.graph.input) + list(m.graph.output) + list(m.graph.value_info):
+    for d in vi.type.tensor_type.shape.dim:
+        if d.dim_param and d.dim_param in names:
+            d.dim_value = size
+onnx.save(onnxslim.slim(m), dst)
+PY
+    then
+      coreml_made=1
+    else
+      rm -f "$d/model_coreml.onnx"
+    fi
+  fi
+  python3 - "$d/config.json" $coreml_made $COREML_TILE <<'PY'
+import json, sys
+path, made, size = sys.argv[1], sys.argv[2] == "1", int(sys.argv[3])
+cfg = json.load(open(path))
+if made:
+    # ONNX Runtime runs only this copy on CoreML, model.onnx on the CPU
+    # provider. 8.5 GB measured for dpdd-l at 1024 px (Activity Monitor;
+    # CoreML memory is not the process's own), assumed for the others
+    cfg["attributes"]["coreml_model"] = "model_coreml.onnx"
+    cfg["attributes"]["coreml_input_size"] = size
+    cfg["attributes"].setdefault("memory_mb", {})["coreml"] = [500, 7700]
+    cfg["coreml_format"] = {"model_coreml": "MLProgram"}
+else:
+    # with dynamic shapes, CoreML took over 100 GB on a 32 GB Mac and got
+    # darktable killed, even with 768 px tiles: ONNX Runtime's CPU
+    # provider runs the model there
+    cfg["attributes"]["skip_providers"] = ["CoreML"]
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PY
+  echo "installed $id in $d$([ $coreml_made = 1 ] && echo ", with a CoreML copy")"
   installed+=("$id")
 done
 

@@ -365,6 +365,17 @@ dt_ai_provider_t dt_ai_env_get_provider(dt_ai_environment_t *env);
  */
 void dt_ai_env_set_cpu_arena(dt_ai_environment_t *env, dt_ai_cpu_arena_t arena);
 
+/**
+ * @brief The CoreML copy of a model, if it has one and would run it.
+ *
+ * A model whose config.json names a file in the attribute "coreml_model"
+ * runs that file, and no other, on CoreML.
+ * @return the file name, to free with g_free(), if the attribute is set,
+ *         the file exists and the configured provider resolves to CoreML
+ *         for it; NULL otherwise.
+ */
+gchar *dt_ai_coreml_model_file(dt_ai_environment_t *env, const char *model_id);
+
 /* --- Execution --- */
 
 /**

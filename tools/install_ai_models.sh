@@ -4,8 +4,8 @@
 # public model list)
 #
 #   install_ai_models.sh [--to DIR | --configdir DIR]         list the models
-#   install_ai_models.sh [--to DIR] [--link] MODEL [MODEL...]  install them
-#   install_ai_models.sh --configdir DIR [--copy] MODEL [MODEL...]
+#   install_ai_models.sh [--to DIR] [--link] [--[no-]coreml] MODEL [MODEL...]
+#   install_ai_models.sh --configdir DIR [--copy] [--[no-]coreml] MODEL [MODEL...]
 #
 # --to DIR: the model folders go straight into DIR, by default
 # ${XDG_DATA_HOME:-~/.local/share}/darktable/models, where darktable
@@ -17,6 +17,8 @@
 # plugins/ai/models_path and plugins/ai/enabled; the first deblur model
 # becomes the active one if none is set. run it while darktable is not
 # running on that configdir.
+# --coreml, --no-coreml: whether the deblur models get a fixed-size copy
+# for CoreML (default on macOS; see tools/deblur/install_model.sh).
 #
 # MODEL, deblur (tools/deblur/install_model.sh, model id deblur-lakdnet-MODEL):
 #   dpdd-l (recommended), lfdpdd-s[-fp16|-int8], dpdd-s, lfdof-s,
@@ -31,6 +33,7 @@
 #   LAKDNET_MODELS  LaKDNet exports, ':'-separated (models/lakdnet)
 #   DEPTHPRO_SRC    Depth Pro download directory (models/depthpro-onnx)
 #   UNIDEPTH_SRC    UniDepth exports (models/unidepth-v2)
+#   COREML_PYTHON   Python with onnx and onnxslim, for the CoreML copy
 #
 # written for bash 3.2 and BSD tools as well (macOS)
 
@@ -47,6 +50,7 @@ die() { echo "install_ai_models.sh: $*" >&2; exit 1; }
 DIR=${XDG_DATA_HOME:-$HOME/.local/share}/darktable/models
 CONFIGDIR=
 LINK=
+coreml=()
 models=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,6 +58,7 @@ while [ $# -gt 0 ]; do
     --configdir) CONFIGDIR=${2:?}; shift 2 ;;
     --copy) LINK=0; shift ;;
     --link) LINK=1; shift ;;
+    --coreml|--no-coreml) coreml=("$1"); shift ;;
     -h|--help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
     -*) die "unknown option $1" ;;
     *) models+=("$1"); shift ;;
@@ -149,9 +154,11 @@ copy=()
 [ "$LINK" = 1 ] || copy=(--copy)
 if [ ${#deblur[@]} -gt 0 ]; then
   if [ -n "$CONFIGDIR" ]; then
-    "$ROOT/tools/deblur/install_model.sh" ${copy[@]+"${copy[@]}"} "$CONFIGDIR" "${deblur[@]}"
+    "$ROOT/tools/deblur/install_model.sh" ${copy[@]+"${copy[@]}"} ${coreml[@]+"${coreml[@]}"} \
+      "$CONFIGDIR" "${deblur[@]}"
   else
-    "$ROOT/tools/deblur/install_model.sh" ${copy[@]+"${copy[@]}"} --models-dir "$DIR" "${deblur[@]}"
+    "$ROOT/tools/deblur/install_model.sh" ${copy[@]+"${copy[@]}"} ${coreml[@]+"${coreml[@]}"} \
+      --models-dir "$DIR" "${deblur[@]}"
   fi
 fi
 if [ ${#depth[@]} -gt 0 ]; then

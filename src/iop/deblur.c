@@ -585,7 +585,14 @@ static _result_t *_compute(const _job_t *j, dt_job_t *job)
   const double residual_mb = 3.0 * sizeof(float) * W * H / DT_MEGA;
   dt_restore_memory_plan_t plan = { 0 };
   const gboolean fits = env && dt_restore_deblur_plan_memory(env, residual_mb, 0, &plan);
-  dt_restore_context_t *ctx = fits ? dt_restore_load_deblur(env) : NULL;
+  dt_restore_context_t *ctx = fits ? dt_restore_load_deblur_plan(env, &plan) : NULL;
+  if(fits && !ctx && plan.coreml)
+  {
+    // the CoreML copy did not load: the model as it runs on the CPU
+    dt_print(DT_DEBUG_AI, "[deblur] image %d: CoreML copy failed to load", j->imgid);
+    ctx = dt_restore_deblur_plan_memory(env, residual_mb, plan.rung + 1, &plan)
+      ? dt_restore_load_deblur_plan(env, &plan) : NULL;
+  }
   _result_t *r = NULL;
   if(!env)
     dt_control_log(_("deblur: AI features are disabled, enable them in preferences > AI"));
@@ -619,10 +626,11 @@ static _result_t *_compute(const _job_t *j, dt_job_t *job)
       ok = !dt_restore_process_tiled(ctx, rgba, W, H, 1, _residual_row, &wr, job);
       if(ok || attempt || (job && dt_control_job_get_state(job) == DT_JOB_STATE_CANCELLED)) break;
       // a failed run may be an allocation that failed: once more, a rung
-      // down the memory ladder (no arena or a smaller tile)
+      // down the memory ladder (the CPU after CoreML, no arena or a
+      // smaller tile)
       dt_restore_unref(ctx);
       ctx = dt_restore_deblur_plan_memory(env, residual_mb, plan.rung + 1, &plan)
-        ? dt_restore_load_deblur(env) : NULL;
+        ? dt_restore_load_deblur_plan(env, &plan) : NULL;
       if(ctx) dt_print(DT_DEBUG_AI, "[deblur] image %d: inference failed, retrying with tile %d",
                        j->imgid, plan.tile);
     }

@@ -653,7 +653,11 @@ static int _process_tiled_linear(dt_restore_context_t *ctx,
   const int total_tiles = nx * ny;
 
   const int tw_max = MIN(T, width), th_max = MIN(T, height);
-  const int pw_max = (tw_max + M - 1) / M * M, ph_max = (th_max + M - 1) / M * M;
+  // a fixed-shape model takes T x T only: tiles cut by a small image are
+  // mirrored up to it
+  const gboolean fixed = ctx->fixed_input;
+  const int pw_max = fixed ? T : (tw_max + M - 1) / M * M;
+  const int ph_max = fixed ? T : (th_max + M - 1) / M * M;
   const size_t band_px = (size_t)th_max * width;
 
   dt_print(DT_DEBUG_AI,
@@ -678,7 +682,7 @@ static int _process_tiled_linear(dt_restore_context_t *ctx,
   {
     const int y0 = ys[ty];
     const int th = MIN(T, height - y0);
-    const int ph = (th + M - 1) / M * M;
+    const int ph = fixed ? T : (th + M - 1) / M * M;
     for(int tx = 0; tx < nx; tx++)
     {
       if(control_job
@@ -689,7 +693,7 @@ static int _process_tiled_linear(dt_restore_context_t *ctx,
       }
       const int x0 = xs[tx];
       const int tw = MIN(T, width - x0);
-      const int pw = (tw + M - 1) / M * M;
+      const int pw = fixed ? T : (tw + M - 1) / M * M;
       const size_t plane = (size_t)pw * ph;
 
       // interleaved RGBA -> planar RGB, reflecting inside the tile
@@ -710,8 +714,10 @@ static int _process_tiled_linear(dt_restore_context_t *ctx,
       if(_run_patch(ctx, tile_in, pw, ph, tile_out, 1, TRUE) != 0)
       {
         // inference failure on the first tile: retry once on the CPU,
-        // as dt_restore_process_tiled does
-        if(tx == 0 && ty == 0 && !cpu_fallback_done
+        // as dt_restore_process_tiled does. not for a fixed-shape copy,
+        // which took 20 GB on the CPU at 1024 px: the caller's memory
+        // plan falls back to the dynamic model instead
+        if(tx == 0 && ty == 0 && !cpu_fallback_done && !fixed
            && dt_restore_reload_session_cpu(ctx))
         {
           dt_print(DT_DEBUG_AI, "[restore_rgb] GPU inference failed; retrying on CPU");

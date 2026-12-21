@@ -107,6 +107,47 @@ lfdpdd-s at 1024). A model without them gets those of the largest export.
 `DT_AI_FREE_MEMORY_MB` in the environment replaces the free memory, to
 test this.
 
+### CoreML (macOS)
+
+The exported models have dynamic height and width. ONNX Runtime's CoreML
+provider splits them into 487 partitions and runs out of memory: on a
+32 GB Mac the process stayed under 8 GB while macOS counted over 100 GB
+for it and killed it, also with 512 px tiles. In MLProgram format CoreML
+refuses them ("unbounded dimension").
+
+On macOS (or with `--coreml`) the installer therefore also writes
+`model_coreml.onnx`: the input fixed at 1024x1024, then simplified with
+onnxslim, which folds the shape arithmetic. CoreML runs that in 4
+partitions, in MLProgram format, at 5.2 s per 1024 px tile for dpdd-l
+on a 32 GB Mac (8.5 GB in Activity Monitor). This needs the Python
+modules `onnx` and `onnxslim`, from `COREML_PYTHON` (default `python3`;
+onnx has no wheels for the newest Python, a 3.12 virtualenv works). The
+int8 models get no copy. The copy computes the same as `model.onnx`
+(max difference 0 on CUDA).
+
+config.json then has:
+
+- `"coreml_model": "model_coreml.onnx"`: ONNX Runtime runs this file,
+  and only this, on CoreML; `model.onnx` (the neural restore preview,
+  for example) runs on the CPU provider there.
+- `"coreml_input_size": 1024` and `"memory_mb": {"coreml": [500, 7700]}`:
+  the CoreML copy is the first rung of the memory plan. When it does
+  not fit, darktable falls back to `model.onnx` on the CPU and its
+  ladder. The CoreML figure was measured for dpdd-l only.
+- `"coreml_format": {"model_coreml": "MLProgram"}`.
+
+The tiler pads every tile to 1024x1024 for the copy, so images smaller
+than a tile are mirrored up to it; on a 900x600 image the result
+differs from `model.onnx` by 3 on average where deblur changes it by
+134. The fixed copy brings nothing on the CPU or CUDA (same speed, 60%
+more memory on the CPU), so those keep `model.onnx`.
+
+Without a copy (int8, `--no-coreml`, or onnx/onnxslim missing),
+config.json gets `"skip_providers": ["CoreML"]` instead: ONNX Runtime's
+CPU provider runs the model on macOS. Unlike `cpu_only`, which keeps
+CoreML on its CPU compute units, a skipped provider never loads the
+model. Models installed before this need installing again.
+
 ## Copy to another machine
 
 With the source tree (and its `models/lakdnet` export) on that

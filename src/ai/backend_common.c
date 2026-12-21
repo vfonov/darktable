@@ -1078,6 +1078,26 @@ static const char *_provider_config_name(dt_ai_provider_t p)
 // constraint dictates). guaranteed to return a concrete provider —
 // never AUTO or CONFIGURED — so _enable_acceleration in the backend
 // has no AUTO case to handle
+// TRUE if the model's attribute "skip_providers" (an array of provider
+// names as in config.json, e.g. "CoreML") names provider p
+static gboolean _provider_skipped(const dt_ai_model_info_t *info, const dt_ai_provider_t p)
+{
+  JsonNode *v = NULL;
+  JsonParser *parser = _attribute_node(info, "skip_providers", &v);
+  gboolean skipped = FALSE;
+  if(v && JSON_NODE_HOLDS_ARRAY(v))
+  {
+    JsonArray *a = json_node_get_array(v);
+    for(guint i = 0; i < json_array_get_length(a) && !skipped; i++)
+    {
+      const char *name = json_array_get_string_element(a, i);
+      skipped = name && !g_ascii_strcasecmp(name, _provider_config_name(p));
+    }
+  }
+  if(parser) g_object_unref(parser);
+  return skipped;
+}
+
 static dt_ai_provider_t _resolve_provider(dt_ai_provider_t configured,
                                           const char *model_id,
                                           const dt_ai_model_info_t *info,
@@ -1163,11 +1183,62 @@ static dt_ai_provider_t _resolve_provider(dt_ai_provider_t configured,
     result = configured;
   }
 
+  // unlike cpu_only, which keeps CoreML on CPU compute units, a skipped
+  // provider does not see the model at all: CoreML's conversion of the
+  // LaKDNet deblur models took over 100 GB on macOS, even for small tiles
+  if(result != DT_AI_PROVIDER_CPU && _provider_skipped(info, result))
+  {
+    dt_print(DT_DEBUG_AI, "[darktable_ai] %s skips %s — using the CPU provider",
+             id, _provider_config_name(result));
+    result = DT_AI_PROVIDER_CPU;
+    *inout_ep_flags = 0;
+  }
+
+  // a model with a CoreML copy (fixed input size, see
+  // tools/deblur/install_model.sh) runs only that copy on CoreML: its
+  // other files have dynamic shapes, which CoreML runs out of memory on
+  if(result == DT_AI_PROVIDER_COREML)
+  {
+    char *copy = dt_ai_model_attribute_string(info, "coreml_model");
+    if(copy && g_strcmp0(copy, model_file ? model_file : "model.onnx"))
+    {
+      dt_print(DT_DEBUG_AI, "[darktable_ai] %s runs %s on CoreML, %s on the CPU provider",
+               id, copy, model_file ? model_file : "model.onnx");
+      result = DT_AI_PROVIDER_CPU;
+      *inout_ep_flags = 0;
+    }
+    g_free(copy);
+  }
+
   if(result == DT_AI_PROVIDER_COREML
      && _coreml_use_mlprogram(info, model_file))
     *inout_ep_flags |= DT_COREML_FLAG_CREATE_MLPROGRAM;
 
   return result;
+}
+
+gchar *dt_ai_coreml_model_file(dt_ai_environment_t *env, const char *model_id)
+{
+  const dt_ai_model_info_t *info = env && model_id ? dt_ai_get_model_info_by_id(env, model_id) : NULL;
+  char *copy = info ? dt_ai_model_attribute_string(info, "coreml_model") : NULL;
+  if(!copy) return NULL;
+
+  g_mutex_lock(&env->lock);
+  const char *dir = g_hash_table_lookup(env->model_paths, model_id);
+  gchar *path = dir ? g_build_filename(dir, copy, NULL) : NULL;
+  g_mutex_unlock(&env->lock);
+  const gboolean present = path && g_file_test(path, G_FILE_TEST_IS_REGULAR);
+  g_free(path);
+
+  uint32_t ep_flags = 0;
+  if(!present
+     || _resolve_provider(DT_AI_PROVIDER_CONFIGURED, model_id, info, copy, &ep_flags)
+          != DT_AI_PROVIDER_COREML)
+  {
+    g_free(copy);
+    return NULL;
+  }
+  return copy;
 }
 
 // provider string conversion

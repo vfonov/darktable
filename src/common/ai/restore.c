@@ -672,39 +672,81 @@ gboolean dt_restore_deblur_plan_memory(dt_restore_env_t *env,
   const int tile = _resolve_tile_size(info, NULL);
   const int pad = MAX(1, dt_ai_model_attribute_int(info, "pad_multiple", 1));
   const double free_mb = dt_ai_free_memory_mb();
+  gchar *coreml = dt_ai_coreml_model_file(env->ai_env, model_id);
+  const int coreml_tile = dt_ai_model_attribute_int(info, "coreml_input_size", 0);
 
-  // rungs: 0 = manifest tile, exact arena; 1 = no arena; 2.. = smaller tiles
-  int n = 2;
+  // rungs: 0 = CoreML copy; 1 = manifest tile, exact arena; 2 = no arena;
+  // 3.. = smaller tiles
+  int n = 3;
   for(int t = tile - DEBLUR_TILE_STEP; t >= DEBLUR_MIN_TILE; t -= DEBLUR_TILE_STEP) n++;
   gboolean fits = FALSE;
-  for(int rung = MAX(0, first); rung < n && !fits; rung++)
+  for(int rung = MAX(coreml && coreml_tile > 0 ? 0 : 1, first); rung < n && !fits; rung++)
   {
-    const dt_ai_cpu_arena_t arena = rung == 0 ? DT_AI_CPU_ARENA_EXACT : DT_AI_CPU_ARENA_OFF;
-    const int t = rung < 2 ? tile : (tile - (rung - 1) * DEBLUR_TILE_STEP) / pad * pad;
+    const dt_ai_cpu_arena_t arena = rung <= 1 ? DT_AI_CPU_ARENA_EXACT : DT_AI_CPU_ARENA_OFF;
+    const int t = rung == 0 ? coreml_tile
+                : rung < 3 ? tile : (tile - (rung - 2) * DEBLUR_TILE_STEP) / pad * pad;
     const double mpx = (double)t * t / 1e6;
-    double mb = dt_ai_model_memory_mb(info, arena, mpx);
-    if(mb < 0.0) mb = _deblur_fallback_mb(arena, mpx);
+    double mb = -1.0;
+    if(rung == 0)
+    {
+      int k = 0;
+      int *v = dt_ai_model_attribute_int_array(info, "memory_mb.coreml", &k);
+      if(v && k == 2) mb = v[0] + v[1] * mpx;
+      g_free(v);
+      // CoreML memory is not the process's own and was only measured
+      // for dpdd-l (8.5 GB at 1024 px), which this assumes for the rest
+      if(mb < 0.0) mb = 500.0 + 7700.0 * mpx;
+    }
+    else
+    {
+      mb = dt_ai_model_memory_mb(info, arena, mpx);
+      if(mb < 0.0) mb = _deblur_fallback_mb(arena, mpx);
+    }
     plan->rung = rung;
     plan->tile = t;
     plan->arena = arena;
+    plan->coreml = rung == 0;
     plan->need_mb = mb + extra_mb;
     plan->free_mb = free_mb;
     fits = free_mb <= 0.0 || plan->need_mb <= free_mb - DT_AI_MEMORY_MARGIN_MB;
+    if(!fits && rung == 0)
+      dt_print(DT_DEBUG_AI, "[restore] %s: CoreML copy needs %.0f MB, %.0f MB free (margin %d MB)",
+               model_id, plan->need_mb, free_mb, DT_AI_MEMORY_MARGIN_MB);
   }
+  g_free(coreml);
   dt_print(DT_DEBUG_AI,
-           "[restore] %s: %s tile %d, %s arena, needs %.0f MB, %.0f MB free (margin %d MB)",
+           "[restore] %s: %s tile %d, %s, needs %.0f MB, %.0f MB free (margin %d MB)",
            model_id, fits ? "using" : "does not fit even with", plan->tile,
-           plan->arena == DT_AI_CPU_ARENA_OFF ? "no" : "exact", plan->need_mb, free_mb,
-           DT_AI_MEMORY_MARGIN_MB);
+           plan->coreml ? "CoreML copy"
+           : plan->arena == DT_AI_CPU_ARENA_OFF ? "no arena" : "exact arena",
+           plan->need_mb, free_mb, DT_AI_MEMORY_MARGIN_MB);
   if(fits) dt_ai_env_set_cpu_arena(env->ai_env, plan->arena);
   g_free(model_id);
   return fits;
 }
 
+dt_restore_context_t *dt_restore_load_deblur_plan(dt_restore_env_t *env,
+                                                  const dt_restore_memory_plan_t *plan)
+{
+  if(!plan || !plan->coreml) return dt_restore_load_deblur(env);
+  char *model_id = env ? dt_ai_models_get_active_for_task(TASK_DEBLUR) : NULL;
+  gchar *file = model_id ? dt_ai_coreml_model_file(env->ai_env, model_id) : NULL;
+  dt_restore_context_t *ctx = file
+    ? _load(env, TASK_DEBLUR, NULL, file, DT_RESTORE_INPUT_KIND_UNKNOWN, 1) : NULL;
+  if(ctx)
+  {
+    ctx->fixed_input = TRUE;
+    ctx->tile_size = plan->tile;
+  }
+  g_free(file);
+  g_free(model_id);
+  return ctx;
+}
+
 gboolean dt_restore_set_tile_size(dt_restore_context_t *ctx, const int tile_size)
 {
   if(!ctx || ctx->tile_blend != DT_RESTORE_TILE_LINEAR || tile_size % ctx->pad_multiple
-     || 2 * ctx->overlap >= tile_size)
+     || 2 * ctx->overlap >= tile_size || (ctx->fixed_input && tile_size != ctx->tile_size))
     return FALSE;
   ctx->tile_size = tile_size;
   return TRUE;

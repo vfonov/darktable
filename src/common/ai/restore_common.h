@@ -158,6 +158,9 @@ struct dt_restore_context_t
   // of dt_restore_get_overlap()
   int overlap;
   int pad_multiple; // model input H and W must be multiples of this
+  // linear tiling of a fixed-shape model (a CoreML copy): every tile is
+  // padded to tile_size x tile_size
+  gboolean fixed_input;
   dt_restore_tile_blend_t tile_blend;
   // color management (RGB path): convert working profile → sRGB before
   // inference and back after. if has_profile is FALSE, fall back to

@@ -274,11 +274,14 @@ typedef struct dt_restore_memory_plan_t
   int arena;      // dt_ai_cpu_arena_t of the model's session
   double need_mb; // estimated peak, extra_mb included
   double free_mb; // free system memory, 0 if unknown
+  gboolean coreml; // run the model's fixed-size CoreML copy
 } dt_restore_memory_plan_t;
 
 // @brief choose the tile size and CPU arena of the active deblur model
 //
-// tries, from rung `first` on: the manifest's tile with the exact arena,
+// tries, from rung `first` on: the model's CoreML copy at its fixed tile
+// size, if dt_ai_coreml_model_file() names one (rung 0, estimate
+// "memory_mb.coreml"); then the manifest's tile with the exact arena,
 // the same tile with no arena (same result, slower), then smaller tiles
 // with no arena down to 512 px (less context for the model). the first
 // whose estimate (manifest "memory_mb") plus extra_mb fits the free
@@ -294,6 +297,12 @@ gboolean dt_restore_deblur_plan_memory(dt_restore_env_t *env,
                                        double extra_mb,
                                        int first,
                                        dt_restore_memory_plan_t *plan);
+
+// @brief load the active deblur model as a plan of
+//        dt_restore_deblur_plan_memory() needs it: its CoreML copy, or
+//        the model as dt_restore_load_deblur() loads it
+dt_restore_context_t *dt_restore_load_deblur_plan(dt_restore_env_t *env,
+                                                  const dt_restore_memory_plan_t *plan);
 
 // @brief replace the tile size of a loaded context (dynamic-shape models
 //        with linear tile blending only), as chosen by

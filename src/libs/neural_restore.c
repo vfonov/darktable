@@ -448,8 +448,10 @@ typedef struct dt_neural_job_t
   // caveat for any LINEAR image in this batch; avoids one warning
   // per file when the user kicks off a multi-image job
   gboolean linear_warned;
-  // deblur only: dt_ai_cpu_arena_t the ctx was loaded with
+  // deblur only: dt_ai_cpu_arena_t the ctx was loaded with, and
+  // whether it is the model's CoreML copy
   int deblur_arena;
+  gboolean deblur_coreml;
 } dt_neural_job_t;
 
 typedef struct dt_neural_format_params_t
@@ -1630,12 +1632,18 @@ static int _process_deblur_one(dt_neural_job_t *j,
       dt_free_align(src);
       return 1;
     }
-    if(!j->ctx || plan.arena != j->deblur_arena)
+    if(!j->ctx || plan.arena != j->deblur_arena || plan.coreml != j->deblur_coreml)
     {
-      // the arena is a session option: load the model again
+      // the arena is a session option, the CoreML copy another file:
+      // load the model again
       dt_restore_unref(j->ctx);
-      j->ctx = dt_restore_load_deblur(j->env);
+      j->ctx = dt_restore_load_deblur_plan(j->env, &plan);
+      if(!j->ctx && plan.coreml
+         && dt_restore_deblur_plan_memory(j->env, 3.0 * sizeof(float) * w * h / DT_MEGA,
+                                          plan.rung + 1, &plan))
+        j->ctx = dt_restore_load_deblur_plan(j->env, &plan);
       j->deblur_arena = plan.arena;
+      j->deblur_coreml = plan.coreml;
       if(!j->ctx)
       {
         dt_control_log(_("failed to load AI %s model"), "deblur");
@@ -1648,9 +1656,13 @@ static int _process_deblur_one(dt_neural_job_t *j,
     wd.width = w;
     wd.out = dt_alloc_align_float((size_t)3 * w * h);
     _setup_restore_for_linear_input(j->ctx, j->preserve_wide_gamut);
+    const double t0 = dt_get_wtime();
     res = wd.out ? dt_restore_process_tiled(j->ctx, src, w, h, 1, _deblur_dng_row_writer, &wd,
                                             j->control_job)
                  : 1;
+    if(res == 0)
+      dt_print(DT_DEBUG_AI, "[neural_restore] deblur image %d: %dx%d with %s, tile %d, in %.1f s",
+               imgid, w, h, dt_restore_get_model_id(j->ctx), plan.tile, dt_get_wtime() - t0);
     if(res == 0)
       res = _write_linear_dng(imgid, out_filename, src_path, &img_meta, wd.out, w, h);
     else

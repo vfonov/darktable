@@ -1,7 +1,7 @@
 #!/bin/bash
 # install the local deblur and depth models for darktable's AI tasks
-# "deblur" and "depth" (local use only; these models are not in any
-# public model list)
+# "deblur" and "depth" (local use only; of these models only Depth Pro
+# can also be downloaded in preferences > AI)
 #
 #   install_ai_models.sh [--to DIR | --configdir DIR]         list the models
 #   install_ai_models.sh [--to DIR] [--link] [--[no-]coreml] MODEL [MODEL...]

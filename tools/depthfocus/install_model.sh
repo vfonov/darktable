@@ -1,6 +1,7 @@
 #!/bin/bash
 # install depth models for darktable's AI task "depth" into a darktable
-# configdir (local use only; these models are not in any public model list)
+# configdir (local use only; of these models only Depth Pro can also be
+# downloaded in preferences > AI)
 #
 #   install_model.sh [--configdir DIR] [--copy] MODEL [MODEL...]
 #   install_model.sh --models-dir DIR [--copy] MODEL [MODEL...]

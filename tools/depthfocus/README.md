@@ -30,8 +30,12 @@ configure time only.
 
 ## Installing a depth model
 
-The models are for local use and are not in darktable's model list
-(`data/ai_models.json`). `tools/depthfocus/install_model.sh` packages them
+Depth Pro (fp16 and fp32) can be downloaded in preferences > AI: select
+"depth pro fp16" or "depth pro fp32" and click "download / update
+selected". The UniDepth models are for local use and are not in darktable's
+model list (`data/ai_models.json`).
+
+`tools/depthfocus/install_model.sh` packages all of them
 into a darktable models directory: a folder per model with the ONNX files
 and a `config.json` that darktable needs, so install with the script rather
 than by copying files.

@@ -196,6 +196,7 @@
 // CONF_PREVIEW_HEIGHT      — preview widget height in pixels
 // CONF_EXPAND_OUTPUT       — output section collapsed/expanded state
 
+#include "ai/backend.h"
 #include "common/ai/restore.h"
 #include "common/ai/restore_rgb.h"
 #include "common/ai/restore_raw_bayer.h"
@@ -447,6 +448,8 @@ typedef struct dt_neural_job_t
   // caveat for any LINEAR image in this batch; avoids one warning
   // per file when the user kicks off a multi-image job
   gboolean linear_warned;
+  // deblur only: dt_ai_cpu_arena_t the ctx was loaded with
+  int deblur_arena;
 } dt_neural_job_t;
 
 typedef struct dt_neural_format_params_t
@@ -1616,6 +1619,31 @@ static int _process_deblur_one(dt_neural_job_t *j,
   int res;
   if(raw)
   {
+    // fit the model to the free memory, as the deblur iop: the output
+    // buffer is allocated next to it; the source already is
+    dt_restore_memory_plan_t plan = { 0 };
+    if(!dt_restore_deblur_plan_memory(j->env, 3.0 * sizeof(float) * w * h / DT_MEGA, 0, &plan))
+    {
+      dt_control_log(_("deblur: not enough memory, %.1f GB needed and %.1f GB free;"
+                       " close other applications and try again"),
+                     (plan.need_mb + DT_AI_MEMORY_MARGIN_MB) / 1024.0, plan.free_mb / 1024.0);
+      dt_free_align(src);
+      return 1;
+    }
+    if(!j->ctx || plan.arena != j->deblur_arena)
+    {
+      // the arena is a session option: load the model again
+      dt_restore_unref(j->ctx);
+      j->ctx = dt_restore_load_deblur(j->env);
+      j->deblur_arena = plan.arena;
+      if(!j->ctx)
+      {
+        dt_control_log(_("failed to load AI %s model"), "deblur");
+        dt_free_align(src);
+        return 1;
+      }
+    }
+    dt_restore_set_tile_size(j->ctx, plan.tile);
     wd.src = src;
     wd.width = w;
     wd.out = dt_alloc_align_float((size_t)3 * w * h);

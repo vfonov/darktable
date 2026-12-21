@@ -316,6 +316,14 @@ The download flow:
 4. the archive is extracted to `~/.local/share/darktable/models/`
 5. the model is immediately discoverable by `dt_ai_env_init()`
 
+Models that somebody else publishes as plain ONNX files on Hugging Face
+do not need an archive: their catalog entry lists the files instead (see
+[Step 3](#step-3-add-model-entry)). Before downloading one, AI
+preferences show its source, size and license and ask. The files are
+fetched one by one, verified, and moved into the models directory
+together with the `config.json` from the entry. The update check skips
+these models: a new version arrives with a new `data/ai_models.json`.
+
 The repository is configured in `darktablerc`:
 ```
 plugins/ai/repository=darktable-org/darktable-ai
@@ -454,6 +462,44 @@ Add the model to `data/ai_models.json`:
 
 The `.dtmodel` file is a zip/tar archive containing `config.json` and
 the ONNX model file(s).
+
+A model published as plain files on Hugging Face lists them in `files`
+and carries the content of its `config.json` in `config`:
+
+```json
+{
+  "id": "your-task-model-name",
+  "name": "your task model name",
+  "task": "your_task",
+  "default": false,
+  "files": [
+    {
+      "name": "model.onnx",
+      "url": "https://huggingface.co/OWNER/REPO/resolve/COMMIT/model.onnx",
+      "sha256": "...",
+      "size": 1392374
+    }
+  ],
+  "config": {
+    "id": "your-task-model-name",
+    "name": "your task model name",
+    "task": "your_task",
+    "version": "1.0",
+    "model_card": { "license": "...", "notes": "..." }
+  }
+}
+```
+
+- `url` must be on `https://huggingface.co/` and name a full commit hash,
+  not a branch, so that the files cannot change
+- `name` is the file name in the model directory; ONNX external data must
+  keep the name that the graph refers to
+- `sha256` and `size` (bytes) are required
+- `config.id` must equal `id`; `license` and `notes` of its `model_card`
+  are shown before the download
+
+An entry that breaks one of these rules is ignored with a message in the
+log.
 
 ### Step 4: Create the UI Consumer
 

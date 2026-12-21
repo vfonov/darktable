@@ -35,6 +35,94 @@
       "task": "upscale",
       "min_version": "1.0",
       "default": true
+    },
+    {
+      "id": "depth-depthpro-fp16",
+      "name": "depth pro fp16",
+      "task": "depth",
+      "min_version": "1.0",
+      "default": false,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://huggingface.co/onnx-community/DepthPro-ONNX/resolve/feefb662b967b477367485dc4f133aeecd638ba4/onnx/model_fp16.onnx",
+          "sha256": "76c5e3ecb0537b579c8695ea3fd9d28f4ff26421780c89186c741fa050c6ae67",
+          "size": 1902751551
+        }
+      ],
+      "config": {
+        "id": "depth-depthpro-fp16",
+        "name": "depth pro fp16",
+        "description": "Apple Depth Pro metric depth, fp16, ONNX from onnx-community/DepthPro-ONNX",
+        "task": "depth",
+        "arch": "depthpro",
+        "backend": "onnx",
+        "version": "1.0",
+        "license": "Apple ASCL",
+        "source": "https://huggingface.co/onnx-community/DepthPro-ONNX (commit feefb662b967b477367485dc4f133aeecd638ba4)",
+        "attributes": {
+          "memory_mb": {
+            "default": [13100, 0],
+            "off": [7300, 0]
+          }
+        },
+        "model_card": {
+          "long_description": "Depth Pro estimates a metric depth map and the focal length from a single image. ONNX export of Apple's model, fp16.",
+          "scope": "depth estimation",
+          "author": "Apple",
+          "source": "https://huggingface.co/onnx-community/DepthPro-ONNX",
+          "paper": "https://arxiv.org/abs/2410.02073",
+          "license": "Apple ASCL",
+          "notes": "the source and Apple's code repository state the Apple Sample Code License (ASCL) for the weights, but Apple's own Hugging Face page states a license limited to non-commercial research"
+        }
+      }
+    },
+    {
+      "id": "depth-depthpro",
+      "name": "depth pro fp32",
+      "task": "depth",
+      "min_version": "1.0",
+      "default": false,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://huggingface.co/onnx-community/DepthPro-ONNX/resolve/feefb662b967b477367485dc4f133aeecd638ba4/onnx/model.onnx",
+          "sha256": "7f4592d2641bb44e78ddd7edc7c694396d4c49135a5b8fca875edc8ddc433007",
+          "size": 1392374
+        },
+        {
+          "name": "model.onnx_data",
+          "url": "https://huggingface.co/onnx-community/DepthPro-ONNX/resolve/feefb662b967b477367485dc4f133aeecd638ba4/onnx/model.onnx_data",
+          "sha256": "54cc0193c2c523b03404faab350edfab902a2415bcaa37e1d1e1beb009e721f7",
+          "size": 3802840576
+        }
+      ],
+      "config": {
+        "id": "depth-depthpro",
+        "name": "depth pro fp32",
+        "description": "Apple Depth Pro metric depth, fp32, ONNX from onnx-community/DepthPro-ONNX",
+        "task": "depth",
+        "arch": "depthpro",
+        "backend": "onnx",
+        "version": "1.0",
+        "license": "Apple ASCL",
+        "source": "https://huggingface.co/onnx-community/DepthPro-ONNX (commit feefb662b967b477367485dc4f133aeecd638ba4)",
+        "attributes": {
+          "memory_mb": {
+            "default": [14400, 0],
+            "off": [7900, 0]
+          }
+        },
+        "model_card": {
+          "long_description": "Depth Pro estimates a metric depth map and the focal length from a single image. ONNX export of Apple's model, fp32.",
+          "scope": "depth estimation",
+          "author": "Apple",
+          "source": "https://huggingface.co/onnx-community/DepthPro-ONNX",
+          "paper": "https://arxiv.org/abs/2410.02073",
+          "license": "Apple ASCL",
+          "notes": "the source and Apple's code repository state the Apple Sample Code License (ASCL) for the weights, but Apple's own Hugging Face page states a license limited to non-commercial research"
+        }
+      }
     }
   ]
 }

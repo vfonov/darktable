@@ -255,6 +255,8 @@ static void _refresh_model_list(dt_prefs_ai_data_t *data)
       source = _("imported from file");
     else if(!model->from_catalog && !model->repository)
       source = _("local");
+    else if(model->files_host)
+      source = model->files_host;
     if(*source) any_third_party = TRUE;
 
     GtkTreeIter iter;
@@ -1148,6 +1150,37 @@ _download_model_with_dialog(dt_prefs_ai_data_t *data, const char *model_id)
   return success;
 }
 
+// a model that darktable does not publish itself comes with somebody else's
+// terms, so say what they are before fetching it
+static gboolean _confirm_download(const dt_ai_model_t *model)
+{
+  if(!model->files || model->repository) return TRUE;
+
+  gint64 size = 0;
+  for(const GList *l = model->files; l; l = g_list_next(l))
+    size += ((const dt_ai_model_file_t *)l->data)->size;
+  gchar *pretty = g_format_size((guint64)size);
+
+  dt_ai_model_card_t *card = dt_ai_model_get_catalog_card(model);
+  GString *text = g_string_new(NULL);
+  g_string_append_printf(text, "%s: %s", _("source"), model->files_host);
+  g_string_append_printf(text, "\n%s: %s", _("download size"), pretty);
+  g_string_append_printf(text, "\n%s: %s", _("license"),
+                         card && card->license ? card->license : _("unknown"));
+  if(card && card->notes)
+    g_string_append_printf(text, "\n\n%s", card->notes);
+
+  const gboolean ok = dt_gui_show_yes_no_dialog(
+    _("download AI model?"), "",
+    _("\"%s\" is not published by darktable\n\n%s\n\ndownload it?"),
+    model->name, text->str);
+
+  g_string_free(text, TRUE);
+  dt_ai_model_card_free(card);
+  g_free(pretty);
+  return ok;
+}
+
 static void _on_download_selected(GtkButton *button, gpointer user_data)
 {
   dt_prefs_ai_data_t *data = (dt_prefs_ai_data_t *)user_data;
@@ -1162,7 +1195,9 @@ static void _on_download_selected(GtkButton *button, gpointer user_data)
       const gboolean need_download = (model->status == DT_AI_MODEL_NOT_DOWNLOADED
                                      || model->status == DT_AI_MODEL_UPDATE_AVAILABLE
                                      || model->status == DT_AI_MODEL_UPDATE_REQUIRED);
+      const gboolean declined = need_download && !_confirm_download(model);
       dt_ai_model_free(model);
+      if(declined) continue;
       if(need_download && !_download_model_with_dialog(data, id))
         break; // stop on error or cancel
     }
@@ -1423,7 +1458,7 @@ static gboolean _confirm_replacement(const dt_ai_repo_model_t *m)
 
   const gboolean same_source =
     !g_strcmp0(existing->repository, m->repository)
-    || (existing->from_catalog
+    || (existing->from_catalog && !existing->files
         && dt_ai_models_is_official_repository(m->repository));
   const gboolean on_disk = existing->status != DT_AI_MODEL_NOT_DOWNLOADED;
 
@@ -1433,7 +1468,8 @@ static gboolean _confirm_replacement(const dt_ai_repo_model_t *m)
     return TRUE;
   }
 
-  gchar *owner = g_strdup(existing->from_catalog
+  gchar *owner = g_strdup(existing->files_host ? existing->files_host
+                            : existing->from_catalog
                             ? _("the official repository")
                             : (existing->repository ? existing->repository
                                                     : _("a local install")));

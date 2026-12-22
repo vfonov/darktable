@@ -33,8 +33,8 @@ CONFIGS = {
     # slow on the CPU (Depth Pro fp32 about 50 s, UniDepth-L fp16 18 s per
     # image); only run with --only cpu-slow
     "cpu-slow": [
-        ("depthpro", "fp32", []), ("depthpro", "fp16", []), ("depthpro", "int8", []), ("depthpro", "q4", []),
-        ("unidepth-l", "fp16", []), ("unidepth-l", "int8", []),
+        ("depthpro", "fp32", []), ("depthpro", "fp16", []), ("depthpro", "q4", []),
+        ("unidepth-l", "fp16", []),
     ],
 }
 

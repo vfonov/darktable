@@ -25,7 +25,7 @@
 #   realj-s[-fp16], realj-l[-fp16] (motion blur)
 # MODEL, depth (tools/depthfocus/install_model.sh):
 #   depthpro[-fp16]                downloaded to DEPTHPRO_SRC if missing
-#   unidepth-{s,b,l}[-fp16|-int8]  from UNIDEPTH_SRC
+#   unidepth-{s,b,l}[-fp16]        from UNIDEPTH_SRC
 # choose the deblur model in the neural restore deblur tab or in
 # preferences > AI, the depth model in the depth focus module.
 #
@@ -73,9 +73,9 @@ model_id() {
     dpdd-l|dpdd-s|lfdof-s|lfdpdd-s|lfdpdd-s-fp16|lfdpdd-s-int8|realj-[sl]|realj-[sl]-fp16)
       echo "deblur deblur-lakdnet-$1" ;;
     depthpro|depthpro-fp16) echo "depth depth-$1" ;;
-    unidepth-[sbl]|unidepth-[sbl]-fp16|unidepth-[sbl]-int8)
+    unidepth-[sbl]|unidepth-[sbl]-fp16)
       local size=${1#unidepth-} label prec=
-      case $size in *-fp16) prec=-fp16 ;; *-int8) prec=-int8 ;; esac
+      case $size in *-fp16) prec=-fp16 ;; esac
       case ${size%%-*} in s) label=small ;; b) label=base ;; l) label=large ;; esac
       echo "depth depth-unidepth-v2-$label$prec" ;;
     *) echo "" ;;
@@ -103,7 +103,7 @@ source_size() {
     depthpro-fp16) files=("$DEPTHPRO_SRC/onnx/model_fp16.onnx") ;;
     unidepth-*)
       local size=${1#unidepth-} prec=fp32
-      case $size in *-fp16) prec=fp16 ;; *-int8) prec=int8 ;; esac
+      case $size in *-fp16) prec=fp16 ;; esac
       local d="$UNIDEPTH_SRC/vit${size%%-*}"
       files=("$d/image_dyn_$prec" "$d/cam_dyn_$prec") ;;
   esac
@@ -120,9 +120,9 @@ if [ ${#models[@]} -eq 0 ]; then
                "realj-s motion deblur" "realj-s-fp16 motion deblur" \
                "realj-l motion deblur" "realj-l-fp16 motion deblur" \
                "depthpro depth" "depthpro-fp16 depth" \
-               "unidepth-s depth" "unidepth-s-fp16 depth" "unidepth-s-int8 depth" \
-               "unidepth-b depth" "unidepth-b-fp16 depth" "unidepth-b-int8 depth" \
-               "unidepth-l depth" "unidepth-l-fp16 depth" "unidepth-l-int8 depth"; do
+               "unidepth-s depth" "unidepth-s-fp16 depth" \
+               "unidepth-b depth" "unidepth-b-fp16 depth" \
+               "unidepth-l depth" "unidepth-l-fp16 depth"; do
     name=${entry%% *}; note=${entry#* }
     read -r _ id <<< "$(model_id "$name")"
     size=$(source_size "$name")

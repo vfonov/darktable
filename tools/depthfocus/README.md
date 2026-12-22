@@ -60,8 +60,8 @@ The script header lists which export file becomes which model file.
 
 `config.json` also gets the measured peak memory of one estimate,
 `"memory_mb": { "default": [MB, 0], "off": [MB, 0] }`, with ONNX
-Runtime's default CPU arena and with none (CPU provider, from 1.9 GB for
-UniDepth-S int8 to 14.4 GB for Depth Pro fp32; 1.05 to 7.9 GB without the
+Runtime's default CPU arena and with none (CPU provider, from 2.2 GB for
+UniDepth-S fp32 to 14.4 GB for Depth Pro fp32; 1.25 to 7.9 GB without the
 arena, about 1.3 to 1.5 times slower). darktable estimates with the
 default arena if that leaves 1.5 GB of the system's free memory, else
 without one, and otherwise refuses with a message (`-d ai` logs the
@@ -390,7 +390,7 @@ with or without this module, so pocl was checked with `test_cl` only.
 - the raster mask consumed by another module
 - darktable's integration test suite with the module (no test added)
 - slow CPU inference runs: Depth Pro on CPU in all precisions, UniDepth-L
-  fp16 and int8 on CPU (`run_depth_models.py --only cpu-slow`)
+  fp16 on CPU (`run_depth_models.py --only cpu-slow`)
 
 ## Local changes outside the module
 

@@ -14,7 +14,7 @@
 # MODEL is one of
 #   depthpro[-fp16]               Depth Pro, onnx-community/DepthPro-ONNX
 #                                 (Apple ASCL), downloaded if missing
-#   unidepth-{s,b,l}[-fp16|-int8] UniDepth V2 ViT-S/B/L dynamic-shape exports
+#   unidepth-{s,b,l}[-fp16]       UniDepth V2 ViT-S/B/L dynamic-shape exports
 #                                 (CC BY-NC 4.0), from the local export
 #
 # models go to DIR/models/<model id>/ (config.json + ONNX files, symlinked
@@ -128,13 +128,10 @@ memory_json() {  # memory_json ID
     depth-depthpro-fp16)           echo 13100 7300 ;;
     depth-unidepth-v2-small)       echo 2200 1250 ;;
     depth-unidepth-v2-small-fp16)  echo 2300 1450 ;;
-    depth-unidepth-v2-small-int8)  echo 1900 1050 ;;
     depth-unidepth-v2-base)        echo 3300 2050 ;;
     depth-unidepth-v2-base-fp16)   echo 3550 2450 ;;
-    depth-unidepth-v2-base-int8)   echo 2600 1550 ;;
     depth-unidepth-v2-large)       echo 5600 4200 ;;
     depth-unidepth-v2-large-fp16)  echo 6250 4650 ;;
-    depth-unidepth-v2-large-int8)  echo 3800 2350 ;;
   esac | while read -r on off; do
     echo "\"memory_mb\": { \"default\": [$on, 0], \"off\": [$off, 0] }"
   done
@@ -162,9 +159,9 @@ for m in "${models[@]}"; do
         "Apple Depth Pro metric depth, $prec, ONNX from onnx-community/DepthPro-ONNX" \
         depthpro "Apple ASCL" "$DEPTHPRO_REPO (commit $DEPTHPRO_COMMIT)" "{ $(memory_json $id) }"
       ;;
-    unidepth-[sbl]|unidepth-[sbl]-fp16|unidepth-[sbl]-int8)
+    unidepth-[sbl]|unidepth-[sbl]-fp16)
       size=${m#unidepth-}; size=${size%%-*}
-      prec=fp32; [[ "$m" == *-fp16 ]] && prec=fp16; [[ "$m" == *-int8 ]] && prec=int8
+      prec=fp32; [[ "$m" == *-fp16 ]] && prec=fp16
       # no ${size^^}: bash 3.2 (macOS) has no case conversion
       case $size in s) vit=vits; label=small; SIZE=S ;; b) vit=vitb; label=base; SIZE=B ;; l) vit=vitl; label=large; SIZE=L ;; esac
       id=depth-unidepth-v2-$label; [ $prec != fp32 ] && id=$id-$prec

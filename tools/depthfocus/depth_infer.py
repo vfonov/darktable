@@ -2,7 +2,7 @@
 """Metric depth estimation for the depthfocus prototype (Depth Pro, UniDepth V2).
 
     depth_infer.py IN --out depth.pfm --model depthpro|unidepth-s|unidepth-b|unidepth-l
-                   [--dtype fp32|fp16|int8|q4] [--fpx N|exif] [--provider cpu|cuda]
+                   [--dtype fp32|fp16] [--fpx N|exif] [--provider cpu|cuda]
 
 Common contract (the `depth` AI task in darktable implements the same one):
 
@@ -65,8 +65,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 DEPTHPRO_DIR = os.environ.get("DEPTHPRO_DIR", os.path.join(ROOT, "models", "depthpro-onnx", "onnx"))
 UNIDEPTH_DIR = os.environ.get("UNIDEPTH_DIR", os.path.join(ROOT, "models", "unidepth-v2"))
 
-DEPTHPRO_FILES = {"fp32": "model.onnx", "fp16": "model_fp16.onnx",
-                  "int8": "model_int8.onnx", "q4": "model_q4.onnx"}
+DEPTHPRO_FILES = {"fp32": "model.onnx", "fp16": "model_fp16.onnx"}
 UNIDEPTH_SIZES = {"unidepth-s": "vits", "unidepth-b": "vitb", "unidepth-l": "vitl"}
 
 # ---------------------------------------------------------------------------
@@ -320,7 +319,7 @@ def main():
     ap.add_argument("input")
     ap.add_argument("--out", required=True, help="depth PFM path")
     ap.add_argument("--model", required=True, choices=["depthpro", *UNIDEPTH_SIZES])
-    ap.add_argument("--dtype", default="fp32", help="depthpro: fp32|fp16|int8|q4; unidepth: fp32|fp16|int8")
+    ap.add_argument("--dtype", default="fp32", help="fp32|fp16")
     ap.add_argument("--fpx", help="focal length in full-image pixels, or 'exif'")
     ap.add_argument("--exif-from", help="file to read EXIF from (default: the input)")
     ap.add_argument("--sensor-width", type=float, help="sensor width in mm for --fpx exif")

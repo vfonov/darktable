@@ -132,8 +132,7 @@ modules, default off) is set; then the export estimates it first.
 ### Where the depth is stored
 
 Next to the image, as two TIFFs named like its XMP sidecar
-(`DSCF5299.RAF.depth.tif`; `DSCF5299_01.RAF.depth.tif` for a duplicate,
-which has its own depth):
+(`DSCF5299.RAF.depth.tif`; `DSCF5299_01.RAF.depth.tif` for a duplicate):
 
 | file | content |
 |---|---|
@@ -156,9 +155,15 @@ go to `<cache dir>/depthfocus-<SHA1 of the library path>.d/<image id>.depth.tif`
 `~/.cache/darktable` unless `--cachedir` says otherwise. Loading looks next
 to the image first, then in the cache.
 
-darktable does not know about these files: moving, copying or deleting
-images in darktable leaves them where they are, and removing an image
-from the library does not delete them.
+Duplicating an image gives the duplicate the depth of the original. The
+two names are hard links to the same file, so this takes no extra disk
+space; where the file system has no hard links, and on Windows, the depth
+is copied. Estimating the depth again for one of them does not change the
+other.
+
+Otherwise darktable does not know about these files: moving, copying or
+deleting images in darktable leaves them where they are, and removing an
+image from the library does not delete them.
 
 ## Tests
 

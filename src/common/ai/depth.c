@@ -39,12 +39,16 @@
 #include "common/file_location.h"
 #include "common/grealpath.h"
 #include "common/image.h"
+#include <errno.h>
 #include <glib/gstdio.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <tiffio.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #define TASK_KEY "depth"
 
@@ -941,6 +945,66 @@ void dt_depth_cache_remove(const dt_imgid_t imgid)
   char base[PATH_MAX] = { 0 };
   if(_sidecar_base(imgid, base, sizeof(base))) _unlink(base);
   if(_cache_base(imgid, base, sizeof(base))) _unlink(base);
+}
+
+static gboolean _has_depth(const char *base)
+{
+  gchar *depth = g_strconcat(base, DEPTH_FILE_DEPTH, NULL);
+  const gboolean found = g_file_test(depth, G_FILE_TEST_IS_REGULAR);
+  g_free(depth);
+  return found;
+}
+
+// give the files of one base a second name. they are never written in place
+// (_write_tiff() renames a new file over the old one), so a later save for
+// one image does not reach the other
+static gboolean _link(const char *from, const char *to)
+{
+#ifdef _WIN32
+  return FALSE;
+#else
+  gchar *from_depth = g_strconcat(from, DEPTH_FILE_DEPTH, NULL);
+  gchar *from_conf = g_strconcat(from, DEPTH_FILE_CONFIDENCE, NULL);
+  gchar *to_depth = g_strconcat(to, DEPTH_FILE_DEPTH, NULL);
+  gchar *to_conf = g_strconcat(to, DEPTH_FILE_CONFIDENCE, NULL);
+  const gboolean ok = (link(from_conf, to_conf) == 0 || errno == ENOENT)
+    && link(from_depth, to_depth) == 0;
+  if(!ok) _unlink(to);
+  g_free(from_depth);
+  g_free(from_conf);
+  g_free(to_depth);
+  g_free(to_conf);
+  return ok;
+#endif
+}
+
+gboolean dt_depth_cache_copy(const dt_imgid_t from,
+                             const dt_imgid_t to)
+{
+  if(from == to) return FALSE;
+  char src[PATH_MAX] = { 0 }, dst[PATH_MAX] = { 0 };
+  const gboolean sidecar = _sidecar_base(from, src, sizeof(src)) && _has_depth(src);
+  if(!sidecar && !(_cache_base(from, src, sizeof(src)) && _has_depth(src))) return FALSE;
+
+  // files left behind by a removed image of the same name
+  dt_depth_cache_remove(to);
+
+  const gboolean have_dst = sidecar
+    ? _sidecar_base(to, dst, sizeof(dst))
+    : _cache_base(to, dst, sizeof(dst));
+  gboolean ok = have_dst && _link(src, dst);
+  if(!ok)
+  {
+    // no hard links on this file system, or the folder is read-only
+    dt_depth_map_t *map = dt_depth_cache_load(from);
+    ok = dt_depth_cache_save(map, to);
+    dt_depth_map_free(map);
+  }
+  if(ok)
+    dt_print(DT_DEBUG_AI, "[depth] image %d: depth copied from image %d", to, from);
+  else
+    dt_print(DT_DEBUG_ALWAYS, "[depth] image %d: cannot copy the depth of image %d", to, from);
+  return ok;
 }
 
 // clang-format off

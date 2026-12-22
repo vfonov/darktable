@@ -44,6 +44,10 @@
 #include "imageio/imageio_libraw.h"
 #include "win/filepath.h"
 
+#ifdef HAVE_AI
+#include "common/ai/depth.h"
+#endif
+
 #ifdef USE_LUA
 #include "lua/image.h"
 #endif
@@ -1928,6 +1932,11 @@ static dt_imgid_t _image_duplicate_with_version(const dt_imgid_t imgid,
 
   if(dt_is_valid_imgid(newid))
   {
+#ifdef HAVE_AI
+    // stored in files named after the image version, not in the database
+    dt_depth_cache_copy(imgid, newid);
+#endif
+
     if(undo)
     {
       dt_undo_duplicate_t *dupundo = malloc(sizeof(dt_undo_duplicate_t));

@@ -113,7 +113,9 @@ modules (lens correction, rotation, perspective) and before crop.
    maximum blur (fraction of the long side; also the module's tiling
    overlap).
 7. **mask:** a raster mask from the depth range or from the distance to the
-   focus plane, feathered, for other modules to use.
+   focus plane, feathered, for modules later in the pipe to use. The module
+   is not tiled while the mask is on, so it needs memory for the whole
+   image.
 8. **views** (darkroom only): image, depth map with a distance legend, and
    "in focus", which tints what lies within the depth of field (circle of
    confusion: image diagonal / 1500).
@@ -179,6 +181,7 @@ onnxruntime (`onnxruntime-gpu` for CUDA).
 | models | `tools/depthfocus/run_depth_models.py --raws DIR`, then `tools/depthfocus/compare_depth.py` | depth maps, focal length vs EXIF, time and memory, reduced precision, z-depth vs ray distance, plane fits; `report/depth/index.html` |
 | AI task | `tools/depthfocus/build_test_depth_task.sh`, then `test_depth_task` (usage in `test_depth_task.c`) | darktable's `depth` task against `depth_infer.py`, disk cache round trip |
 | darktable | `tools/depthfocus/sheets.py --raws DIR` | contact sheets, cache hit, out-of-date detection, preview vs export; `report/sheets/index.html` |
+| raster mask | `tools/depthfocus/test_mask.py [--opencl]` | exports with a later module masked by the depth mask, against the mask computed from the synthetic depth |
 | OpenCL | build `test_cl` (line in `test_cl.c`), then `test_cl --image IN.tif --depth D.pfm --mode render --platform nvidia` | the OpenCL renderer against the CPU, any platform |
 
 `run_depth_models.py` reads full-size display-referred images from
@@ -387,7 +390,6 @@ with or without this module, so pocl was checked with `test_cl` only.
 
 ### Not verified
 
-- the raster mask consumed by another module
 - darktable's integration test suite with the module (no test added)
 - slow CPU inference runs: Depth Pro on CPU in all precisions, UniDepth-L
   fp16 on CPU (`run_depth_models.py --only cpu-slow`)

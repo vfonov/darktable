@@ -183,7 +183,8 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING
+    | IOP_FLAGS_WRITE_RASTER;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -479,11 +480,21 @@ void commit_params(dt_iop_module_t *self,
 {
   memcpy(piece->data, p1, sizeof(dt_iop_depthfocus_params_t));
   const dt_iop_depthfocus_params_t *p = (dt_iop_depthfocus_params_t *)p1;
-  g_hash_table_remove_all(self->raster_mask.source.masks);
+  GHashTable *masks = self->raster_mask.source.masks;
+  // IOP_FLAGS_WRITE_RASTER makes dt_iop_advertise_rastermask() offer the blend
+  // mask even when blending is off and there is none
+  const uint32_t blend_mode = ((dt_develop_blend_params_t *)piece->blendop_data)->mask_mode;
+  if(!(blend_mode & DEVELOP_MASK_ENABLED) || (blend_mode & DEVELOP_MASK_RASTER))
+    g_hash_table_remove(masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+  g_hash_table_remove(masks, GINT_TO_POINTER(_mask_id));
   if(p->mask_mode != DT_DEPTHFOCUS_MASK_OFF)
-    g_hash_table_insert(self->raster_mask.source.masks, GINT_TO_POINTER(_mask_id),
+  {
+    g_hash_table_insert(masks, GINT_TO_POINTER(_mask_id),
                         g_strdup(p->mask_mode == DT_DEPTHFOCUS_MASK_RANGE ? _("depth range")
                                                                            : _("distance from focus plane")));
+    // a tile would store a mask of its own size
+    piece->process_tiling_ready = FALSE;
+  }
 }
 
 void modify_roi_in(dt_iop_module_t *self,

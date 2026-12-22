@@ -115,6 +115,12 @@ gboolean dt_depth_cache_save(const dt_depth_map_t *map,
                              const dt_imgid_t imgid);
 dt_depth_map_t *dt_depth_cache_load(const dt_imgid_t imgid);
 void dt_depth_cache_remove(const dt_imgid_t imgid);
+/* give the image `to` the stored depth of the image `from`, replacing its
+   own. the files are shared through hard links where possible; a later save
+   for either image leaves the other's depth alone. FALSE if `from` has no
+   depth or it cannot be written */
+gboolean dt_depth_cache_copy(const dt_imgid_t from,
+                             const dt_imgid_t to);
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

@@ -27,15 +27,18 @@
 static const char *_images[] = { "mire1.cr2", "hlrecovery.arw", "bayer4.crw", NULL };
 static gchar *_tmpdir = NULL;
 
-int dt_test_catalog_setup(void **state)
+static int _setup(const gboolean file_library)
 {
   _tmpdir = g_dir_make_tmp("dt-catalog-test-XXXXXX", NULL);
   if(!_tmpdir) return -1;
+  gchar *library = file_library
+    ? g_build_filename(_tmpdir, "library.db", NULL)
+    : g_strdup(":memory:");
 
   // the build tree layout, passed by CMake: the test binary is not next to
   // darktable's data and modules
   char *argv[] = { "darktable-test",
-                   "--library", ":memory:",
+                   "--library", library,
                    "--configdir", _tmpdir,
                    "--cachedir", _tmpdir,
                    "--datadir", DT_TEST_DATADIR,
@@ -44,7 +47,9 @@ int dt_test_catalog_setup(void **state)
                    "--conf", "write_sidecar_files=never",
                    NULL };
   const int argc = sizeof(argv) / sizeof(argv[0]) - 1;
-  if(dt_init(argc, argv, FALSE, FALSE, NULL)) return -1;
+  const int failed = dt_init(argc, argv, FALSE, FALSE, NULL);
+  g_free(library);
+  if(failed) return -1;
 
   dt_film_t film;
   dt_film_init(&film);
@@ -60,6 +65,21 @@ int dt_test_catalog_setup(void **state)
     if(!dt_is_valid_imgid(imgid)) return -1;
   }
   return 0;
+}
+
+int dt_test_catalog_setup(void **state)
+{
+  return _setup(FALSE);
+}
+
+int dt_test_catalog_setup_file_library(void **state)
+{
+  return _setup(TRUE);
+}
+
+const char *dt_test_catalog_tmpdir(void)
+{
+  return _tmpdir;
 }
 
 static void _rm_rf(const char *path)

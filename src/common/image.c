@@ -45,6 +45,7 @@
 #include "win/filepath.h"
 
 #ifdef HAVE_AI
+#include "common/ai/deblur_cache.h"
 #include "common/ai/depth.h"
 #endif
 
@@ -1935,6 +1936,7 @@ static dt_imgid_t _image_duplicate_with_version(const dt_imgid_t imgid,
 #ifdef HAVE_AI
     // stored in files named after the image version, not in the database
     dt_depth_cache_copy(imgid, newid);
+    dt_deblur_cache_copy(imgid, newid);
 #endif
 
     if(undo)

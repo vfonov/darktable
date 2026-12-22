@@ -29,8 +29,10 @@ int dt_test_catalog_teardown(void **state);
 // the same with the library in a file, for code that treats ":memory:" apart
 int dt_test_catalog_setup_file_library(void **state);
 
-// the temporary config and cache directory, removed by the teardown
-const char *dt_test_catalog_tmpdir(void);
+// a copy of a test image, imported as a.crw from a new writable folder in
+// the temporary directory: the test images are in the source tree. g_free
+// the folder path. NO_IMGID on failure
+dt_imgid_t dt_test_catalog_import_copy(const char *folder, gchar **dir);
 
 // id of an imported test image, by file name (e.g. "mire1.cr2")
 dt_imgid_t dt_test_catalog_image(const char *filename);

@@ -24,7 +24,6 @@
 
 #include "catalog_fixture.h"
 #include "common/ai/depth.h"
-#include "common/film.h"
 #include "common/image.h"
 
 #include <glib/gstdio.h>
@@ -79,31 +78,6 @@ static void _check_none(const dt_imgid_t imgid)
   assert_null(dt_depth_cache_load(imgid));
 }
 
-// an image in a writable folder of its own: the integration test images
-// are in the source tree
-static dt_imgid_t _import(const char *folder, gchar **dir)
-{
-  *dir = g_build_filename(dt_test_catalog_tmpdir(), folder, NULL);
-  assert_int_equal(g_mkdir(*dir, 0755), 0);
-  gchar *src = g_build_filename(DT_TEST_IMAGES, "bayer4.crw", NULL);
-  gchar *dst = g_build_filename(*dir, "a.crw", NULL);
-  gchar *data = NULL;
-  gsize size = 0;
-  assert_true(g_file_get_contents(src, &data, &size, NULL));
-  assert_true(g_file_set_contents(dst, data, size, NULL));
-  g_free(data);
-
-  dt_film_t film;
-  dt_film_init(&film);
-  const dt_filmid_t filmid = dt_film_new(&film, *dir);
-  dt_film_cleanup(&film);
-  const dt_imgid_t imgid = dt_image_import(filmid, dst, TRUE, FALSE);
-  assert_true(dt_is_valid_imgid(imgid));
-  g_free(src);
-  g_free(dst);
-  return imgid;
-}
-
 static dt_imgid_t _duplicate(const dt_imgid_t imgid)
 {
   const dt_imgid_t dup = dt_image_duplicate(imgid);
@@ -115,7 +89,7 @@ static dt_imgid_t _duplicate(const dt_imgid_t imgid)
 static void test_duplicate(void **state)
 {
   gchar *dir;
-  const dt_imgid_t imgid = _import("duplicate", &dir);
+  const dt_imgid_t imgid = dt_test_catalog_import_copy("duplicate", &dir);
 
   // nothing to copy
   _check_none(_duplicate(imgid));
@@ -143,7 +117,7 @@ static void test_duplicate(void **state)
 static void test_replace(void **state)
 {
   gchar *dir;
-  const dt_imgid_t imgid = _import("replace", &dir);
+  const dt_imgid_t imgid = dt_test_catalog_import_copy("replace", &dir);
   const dt_imgid_t dup = _duplicate(imgid);
   _save(dup, 5.0f, TRUE);
   gchar *confidence = g_build_filename(dir, "a_01.crw.depth-confidence.tif", NULL);
@@ -166,7 +140,7 @@ static void test_replace(void **state)
 static void test_read_only_folder(void **state)
 {
   gchar *dir;
-  const dt_imgid_t in_folder = _import("readonly", &dir);
+  const dt_imgid_t in_folder = dt_test_catalog_import_copy("readonly", &dir);
   _save(in_folder, 1.0f, TRUE);
   assert_int_equal(g_chmod(dir, 0555), 0);
   if(g_access(dir, W_OK) == 0)

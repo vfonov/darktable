@@ -32,7 +32,7 @@
  * takes minutes per image on the CPU, so it runs once, on request, on the
  * module's input of the whole image at full resolution. The result is kept as a
  * residual, model output minus input, next to the image
- * (DSC00219.ARW.deblur.tif, see _cache_path()) with a hash of the history
+ * (DSC00219.ARW.deblur.tif, see dt_deblur_cache_path()) with a hash of the history
  * before the module. process() adds strength x residual, sampled at the
  * pipe's scale, so the strength slider, blending and masks are
  * interactive, and every zoom and the export show the same result. The
@@ -47,14 +47,12 @@
 
 #include "bauhaus/bauhaus.h"
 #include "ai/backend.h"
+#include "common/ai/deblur_cache.h"
 #include "common/ai/restore.h"
 #include "common/ai/restore_rgb.h"
 #include "common/ai_models.h"
 #include "common/colorspaces.h"
 #include "common/darktable.h"
-#include "common/database.h"
-#include "common/file_location.h"
-#include "common/grealpath.h"
 #include "common/image.h"
 #include "common/imagebuf.h"
 #include "common/iop_order.h"
@@ -84,7 +82,6 @@ DT_MODULE_INTROSPECTION(1, dt_iop_deblur_params_t)
 #define CONF_COMPUTE_ON_EXPORT "plugins/darkroom/deblur/compute_on_export"
 #define TASK "deblur"
 #define FILE_FORMAT "darktable deblur residual 1"
-#define CACHE_SUBDIR "deblur"
 // residual on disk: 16-bit signed integers in steps of 1/RESIDUAL_SCALE,
 // about 0.016/255, which a later 8 or 16-bit export cannot show
 #define RESIDUAL_SCALE 16384.0f
@@ -212,48 +209,6 @@ static dt_hash_t _input_hash(const dt_develop_t *dev, const double order)
 
 /* ---- disk cache ---------------------------------------------------------- */
 
-/* next to the image, named like its XMP sidecar (DSC00219.ARW.deblur.tif,
-   DSC00219_01.ARW.deblur.tif for a duplicate, .deblur-<n>.tif for the
-   instance n > 0), as the depth of depthfocus (src/common/ai/depth.c).
-   Where the image's folder is not writable, in the cache directory: one
-   directory per library, files named by image id */
-static gboolean _cache_path(const dt_imgid_t imgid, const int instance, const gboolean for_writing,
-                            char *out, const size_t size)
-{
-  gboolean from_cache = FALSE;
-  char path[PATH_MAX] = { 0 };
-  dt_image_full_path(imgid, path, sizeof(path), &from_cache);
-  gchar *suffix = instance > 0 ? g_strdup_printf(".deblur-%d.tif", instance) : g_strdup(".deblur.tif");
-  gboolean ok = FALSE;
-  if(path[0])
-  {
-    dt_image_path_append_version(imgid, path, sizeof(path));
-    gchar *dir = g_path_get_dirname(path);
-    gchar *side = g_strconcat(path, suffix, NULL);
-    const gboolean usable = for_writing ? g_access(dir, W_OK) == 0 : g_file_test(side, G_FILE_TEST_EXISTS);
-    if(usable) ok = g_strlcpy(out, side, size) < size;
-    g_free(dir);
-    g_free(side);
-  }
-  if(!ok)
-  {
-    const gchar *dbpath = darktable.db ? dt_database_get_path(darktable.db) : NULL;
-    if(dbpath && strcmp(dbpath, ":memory:"))
-    {
-      char cachedir[PATH_MAX] = { 0 };
-      dt_loc_get_user_cache_dir(cachedir, sizeof(cachedir));
-      gchar *abspath = g_realpath(dbpath);
-      if(!abspath) abspath = g_strdup(dbpath);
-      gchar *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, abspath, -1);
-      ok = snprintf(out, size, "%s/%s-%s.d/%d%s", cachedir, CACHE_SUBDIR, hash, imgid, suffix) < (int)size;
-      g_free(hash);
-      g_free(abspath);
-    }
-  }
-  g_free(suffix);
-  return ok;
-}
-
 static TIFF *_tiff_open(const char *path, const char *mode)
 {
 #ifdef _WIN32
@@ -271,7 +226,7 @@ static TIFF *_tiff_open(const char *path, const char *mode)
 static gboolean _cache_save(const _result_t *r)
 {
   char path[PATH_MAX];
-  if(!_cache_path(r->imgid, r->instance, TRUE, path, sizeof(path))) return FALSE;
+  if(!dt_deblur_cache_path(r->imgid, r->instance, TRUE, path, sizeof(path))) return FALSE;
   gchar *dir = g_path_get_dirname(path);
   g_mkdir_with_parents(dir, 0750);
   g_free(dir);
@@ -333,7 +288,7 @@ static gboolean _cache_save(const _result_t *r)
 static _result_t *_cache_load(const dt_imgid_t imgid, const int instance)
 {
   char path[PATH_MAX];
-  if(!_cache_path(imgid, instance, FALSE, path, sizeof(path)) || !g_file_test(path, G_FILE_TEST_EXISTS))
+  if(!dt_deblur_cache_path(imgid, instance, FALSE, path, sizeof(path)) || !g_file_test(path, G_FILE_TEST_EXISTS))
     return NULL;
   TIFF *tif = _tiff_open(path, "r");
   if(!tif) return NULL;

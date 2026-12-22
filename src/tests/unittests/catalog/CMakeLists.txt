@@ -6,7 +6,7 @@ set(DT_TEST_IMAGES "${CMAKE_SOURCE_DIR}/src/tests/integration/images")
 if(EXISTS "${DT_TEST_IMAGES}/mire1.cr2")
   set(DT_CATALOG_SUITES test_catalog_basics test_catalog_film test_catalog_metadata test_catalog_presets test_catalog_styles test_catalog_tags test_catalog_filter)
   if(USE_AI)
-    list(APPEND DT_CATALOG_SUITES test_catalog_depth)
+    list(APPEND DT_CATALOG_SUITES test_catalog_deblur test_catalog_depth)
   endif(USE_AI)
   foreach(suite ${DT_CATALOG_SUITES})
     add_cmocka_test(${suite}

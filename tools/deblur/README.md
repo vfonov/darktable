@@ -198,6 +198,11 @@ date" when anything before the module has changed since (press
 - as the residual (model output minus input) in 3 x 16 bit, deflate: 95 to
   135 MB for a 26 to 33 MP image.
 
+Duplicating an image gives the duplicate the result of the original. The
+two names are hard links to the same file, so this takes no extra disk
+space; where the file system has no hard links, and on Windows, the file
+is copied. Recomputing one of them does not change the other.
+
 **strength** blends from the module input (0 %) to the model result
 (100 %). The usual blending applies on top, with drawn and parametric
 masks. Raster masks of other modules are not available: every module that

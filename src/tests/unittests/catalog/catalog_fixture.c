@@ -77,11 +77,6 @@ int dt_test_catalog_setup_file_library(void **state)
   return _setup(TRUE);
 }
 
-const char *dt_test_catalog_tmpdir(void)
-{
-  return _tmpdir;
-}
-
 static void _rm_rf(const char *path)
 {
   GDir *d = g_dir_open(path, 0, NULL);
@@ -116,6 +111,30 @@ int dt_test_catalog_teardown(void **state)
     return rc;
   }
   return 0;
+}
+
+dt_imgid_t dt_test_catalog_import_copy(const char *folder, gchar **dir)
+{
+  *dir = g_build_filename(_tmpdir, folder, NULL);
+  gchar *src = g_build_filename(DT_TEST_IMAGES, "bayer4.crw", NULL);
+  gchar *dst = g_build_filename(*dir, "a.crw", NULL);
+  gchar *data = NULL;
+  gsize size = 0;
+  dt_imgid_t imgid = NO_IMGID;
+  if(g_mkdir(*dir, 0755) == 0
+     && g_file_get_contents(src, &data, &size, NULL)
+     && g_file_set_contents(dst, data, size, NULL))
+  {
+    dt_film_t film;
+    dt_film_init(&film);
+    const dt_filmid_t filmid = dt_film_new(&film, *dir);
+    dt_film_cleanup(&film);
+    if(dt_is_valid_filmid(filmid)) imgid = dt_image_import(filmid, dst, TRUE, FALSE);
+  }
+  g_free(data);
+  g_free(src);
+  g_free(dst);
+  return imgid;
 }
 
 dt_imgid_t dt_test_catalog_image(const char *filename)

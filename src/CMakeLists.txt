@@ -586,6 +586,7 @@ if(USE_AI)
   FILE(GLOB SOURCE_FILES_AI
     "common/ai_models.c"
     "common/ai/segmentation.c"
+    "common/ai/deblur_cache.c"
     "common/ai/depth.c"
     "common/ai/restore.c"
     "common/ai/restore_rgb.c"

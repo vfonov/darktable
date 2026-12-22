@@ -21,10 +21,8 @@
  * (src/common/ai/depth.h). Optics and renderer are in depthfocus_core.h,
  * shared with tools/depthfocus/depthfocus_cli.
  *
- * The depth map is estimated once, on request, from the module's input
- * (the whole image, rendered display-referred as the models expect) and
- * stored next to the image (DSCF5299.RAF.depth, see src/common/ai/depth.c)
- * with a hash of the geometry modules before this one. The darkroom and
+ * The depth map is estimated once, on request, and stored next to the
+ * image (src/develop/depth_map.h). The darkroom and
  * exports keep using a stale depth until the user recomputes it; an export
  * with no depth leaves the image unchanged (or estimates the depth first,
  * by preference).
@@ -35,15 +33,10 @@
  * step = iscale / s, so every zoom and the export see the same depth. */
 
 #include "bauhaus/bauhaus.h"
-#include "common/ai/depth.h"
-#include "common/ai_models.h"
 #include "common/darktable.h"
 #include "common/imagebuf.h"
-#include "common/mipmap_cache.h"
-#include "common/iop_order.h"
-#include "control/conf.h"
 #include "control/control.h"
-#include "control/jobs.h"
+#include "develop/depth_map.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
@@ -59,15 +52,12 @@
 #include "iop/depthfocus_cl.h"
 
 #include <gtk/gtk.h>
-#include <glib/gstdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 DT_MODULE_INTROSPECTION(1, dt_iop_depthfocus_params_t)
 
-#define CONF_ESTIMATE_ON_EXPORT "plugins/darkroom/depthfocus/estimate_on_export"
-#define CONF_MODEL "plugins/darkroom/depthfocus/model"
 #define FOCUS_MIN_M 0.1f      // slider range of the focus distance
 #define FOCUS_MAX_M 1000.0f   // the slider's maximum stands for infinity
 #define MAX_TILT_DEG 15.0     // limit of the 3-point solve
@@ -121,30 +111,14 @@ typedef enum _pick_t
   _PICK_PLANE = 2
 } _pick_t;
 
-// a depth map shared by all pipes of an image, with reference counting:
-// estimating a new depth replaces it while pipes may still use the old one
-typedef struct _depth_entry_t
-{
-  dt_imgid_t imgid;
-  dt_depth_map_t *map;
-  int refs;
-  gboolean dead;            // replaced: free when the last user releases it
-  gboolean override;        // loaded from DT_DEPTHFOCUS_DEPTH (tests)
-  float range_scale;        // depth scale the layer range belongs to
-  float inv_near, inv_far;
-} _depth_entry_t;
-
 typedef struct dt_iop_depthfocus_global_data_t
 {
-  GMutex lock;
-  GList *entries;           // most recently used first
-  GHashTable *running;      // image ids with an estimation job
   int kernels[DT_DEPTHFOCUS_CL_COUNT];   // see depthfocus_cl.h
 } dt_iop_depthfocus_global_data_t;
 
 typedef struct dt_iop_depthfocus_gui_data_t
 {
-  GtkWidget *model, *estimate, *status;
+  dt_dev_depth_gui_t depth;
   GtkWidget *focus, *f_number, *tilt, *swing, *depth_scale;
   GtkWidget *pick_focus, *pick_plane;
   GtkWidget *view[3], *info;   // view: one toggle button per _view_t
@@ -192,177 +166,6 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
                                             dt_dev_pixelpipe_iop_t *piece)
 {
   return IOP_CS_RGB;
-}
-
-/* ---- depth maps -------------------------------------------------------- */
-
-// geometry of the module input: the enabled distortion modules before this
-// one (also hashed by the object mask, src/develop/masks/object.c).
-// Exposure or color changes do not invalidate the depth.
-static dt_hash_t _geometry_hash(const dt_develop_t *dev, const double order)
-{
-  // from the history, not the modules: an export dev applies the history
-  // to the pipe only, its modules keep their defaults (no
-  // dt_dev_pop_history_items on that path). No image id: the depth file
-  // next to the image stays valid after a re-import or in another library
-  dt_hash_t h = DT_INITHASH;
-  for(const GList *l = dev->iop; l; l = g_list_next(l))
-  {
-    const dt_iop_module_t *m = l->data;
-    if(m->iop_order >= order || !(m->operation_tags() & IOP_TAG_DISTORT)) continue;
-    const dt_dev_history_item_t *last = NULL;
-    int k = 0;
-    for(const GList *hl = dev->history; hl && k < dev->history_end; hl = g_list_next(hl), k++)
-      if(((dt_dev_history_item_t *)hl->data)->module == m) last = hl->data;
-    if(last && last->enabled)
-    {
-      h = dt_hash(h, m->op, strlen(m->op));
-      h = dt_hash(h, &m->multi_priority, sizeof(m->multi_priority));
-      h = dt_hash(h, last->params, m->params_size);
-    }
-  }
-  return h;
-}
-
-// DT_DEPTHFOCUS_DEPTH=grid.pfm (z-depth, single channel) replaces the
-// estimated depth, for tests with known depth; DT_DEPTHFOCUS_FPX is the
-// focal length in full-image pixels (default: 1.2 x the long side, or the
-// EXIF focal length)
-static dt_depth_map_t *_load_override(const char *path)
-{
-  FILE *f = g_fopen(path, "rb");
-  if(!f) return NULL;
-  char type[3] = { 0 };
-  int w = 0, h = 0;
-  float scale = 0.0f;
-  dt_depth_map_t *map = NULL;
-  if(fscanf(f, "%2s %d %d %f", type, &w, &h, &scale) == 4 && !strcmp(type, "Pf") && w > 0 && h > 0
-     && fgetc(f) != EOF)
-  {
-    map = g_new0(dt_depth_map_t, 1);
-    map->width = w;
-    map->height = h;
-    map->depth = dt_alloc_align_float((size_t)w * h);
-    map->confidence = dt_alloc_align_float((size_t)w * h);
-    gboolean ok = map->depth && map->confidence;
-    // PFM rows are stored bottom to top
-    for(int y = h - 1; ok && y >= 0; y--)
-      ok = fread(map->depth + (size_t)y * w, sizeof(float), w, f) == (size_t)w;
-    if(ok)
-    {
-      for(size_t i = 0; i < (size_t)w * h; i++) map->confidence[i] = 1.0f;
-      g_strlcpy(map->model_id, "file", sizeof(map->model_id));
-    }
-    else
-    {
-      dt_depth_map_free(map);
-      map = NULL;
-    }
-  }
-  fclose(f);
-  return map;
-}
-
-static void _entry_free(_depth_entry_t *e)
-{
-  dt_depth_map_free(e->map);
-  g_free(e);
-}
-
-// the depth of an image, from memory or disk; NULL if none.
-// Release with _depth_release().
-static _depth_entry_t *_depth_acquire(dt_iop_depthfocus_global_data_t *gd, const dt_imgid_t imgid)
-{
-  g_mutex_lock(&gd->lock);
-  _depth_entry_t *e = NULL;
-  for(GList *l = gd->entries; l; l = g_list_next(l))
-  {
-    _depth_entry_t *c = l->data;
-    if(c->imgid == imgid)
-    {
-      e = c;
-      gd->entries = g_list_remove_link(gd->entries, l);
-      gd->entries = g_list_concat(l, gd->entries);
-      break;
-    }
-  }
-  if(!e)
-  {
-    const char *override = g_getenv("DT_DEPTHFOCUS_DEPTH");
-    dt_depth_map_t *map = override && override[0] ? _load_override(override) : dt_depth_cache_load(imgid);
-    if(map)
-    {
-      e = g_new0(_depth_entry_t, 1);
-      e->imgid = imgid;
-      e->map = map;
-      e->override = override && override[0];
-      e->range_scale = -1.0f;
-      gd->entries = g_list_prepend(gd->entries, e);
-      // keep a few images: the darkroom one and concurrent exports
-      while(g_list_length(gd->entries) > 4)
-      {
-        GList *last = g_list_last(gd->entries);
-        _depth_entry_t *old = last->data;
-        if(old->refs > 0) break;
-        gd->entries = g_list_delete_link(gd->entries, last);
-        _entry_free(old);
-      }
-    }
-  }
-  if(e) e->refs++;
-  g_mutex_unlock(&gd->lock);
-  return e;
-}
-
-static void _depth_release(dt_iop_depthfocus_global_data_t *gd, _depth_entry_t *e)
-{
-  if(!e) return;
-  g_mutex_lock(&gd->lock);
-  e->refs--;
-  const gboolean free_it = e->dead && e->refs == 0;
-  g_mutex_unlock(&gd->lock);
-  if(free_it) _entry_free(e);
-}
-
-// replace the depth of an image (new estimate); takes ownership of map
-static void _depth_replace(dt_iop_depthfocus_global_data_t *gd, const dt_imgid_t imgid, dt_depth_map_t *map)
-{
-  g_mutex_lock(&gd->lock);
-  for(GList *l = gd->entries; l; l = g_list_next(l))
-  {
-    _depth_entry_t *c = l->data;
-    if(c->imgid == imgid)
-    {
-      gd->entries = g_list_delete_link(gd->entries, l);
-      if(c->refs > 0)
-        c->dead = TRUE;
-      else
-        _entry_free(c);
-      break;
-    }
-  }
-  _depth_entry_t *e = g_new0(_depth_entry_t, 1);
-  e->imgid = imgid;
-  e->map = map;
-  e->range_scale = -1.0f;
-  gd->entries = g_list_prepend(gd->entries, e);
-  g_mutex_unlock(&gd->lock);
-}
-
-// layer range for the current depth scale, cached in the entry
-static void _layer_range(dt_iop_depthfocus_global_data_t *gd, _depth_entry_t *e, const float depth_scale,
-                         float *inv_near, float *inv_far)
-{
-  g_mutex_lock(&gd->lock);
-  if(e->range_scale != depth_scale)
-  {
-    dt_depthfocus_layer_range(e->map->depth, (size_t)e->map->width * e->map->height, depth_scale,
-                              &e->inv_near, &e->inv_far);
-    e->range_scale = depth_scale;
-  }
-  *inv_near = e->inv_near;
-  *inv_far = e->inv_far;
-  g_mutex_unlock(&gd->lock);
 }
 
 /* ---- lens --------------------------------------------------------------- */
@@ -424,39 +227,6 @@ static gboolean _lens(const dt_iop_depthfocus_params_t *p,
 
 /* ---- pipe --------------------------------------------------------------- */
 
-typedef struct _job_t
-{
-  dt_iop_depthfocus_global_data_t *gd;
-  dt_imgid_t imgid;
-  int32_t history_end;
-  double iop_order;
-  dt_hash_t hash;
-  char *model_id;           // NULL: no depth model installed
-} _job_t;
-
-static void _job_free(void *data)
-{
-  _job_t *j = data;
-  g_free(j->model_id);
-  g_free(j);
-}
-
-// the depth model the user chose in the module, or the default (UniDepth
-// first, see dt_depth_models()) when that one is not installed; NULL if
-// none is. g_free it
-static char *_model_choice(void)
-{
-  GList *ids = dt_depth_models();
-  const char *chosen = dt_conf_get_string_const(CONF_MODEL);
-  GList *l = g_list_find_custom(ids, chosen, (GCompareFunc)g_strcmp0);
-  if(!l) l = ids;
-  char *id = l ? g_strdup(l->data) : NULL;
-  g_list_free_full(ids, g_free);
-  return id;
-}
-
-static dt_depth_map_t *_estimate(const _job_t *j, dt_job_t *job, const gint *cancel);
-
 static inline float _step(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi)
 {
   return piece->iscale / roi->scale;
@@ -469,7 +239,7 @@ static int _margin(const dt_iop_depthfocus_data_t *d, const dt_dev_pixelpipe_iop
   const float step = _step(piece, roi);
   const float longside = fmaxf(piece->buf_in.width, piece->buf_in.height) * piece->iscale;
   const float blur = 0.5f * d->max_blur * longside / step;
-  const float refine = 2.0f * d->edge_refine * 0.004f * longside / step;
+  const float refine = 2.0f * d->edge_refine * DT_DEV_DEPTH_REFINE * longside / step;
   return (int)ceilf(blur + refine) + 4;
 }
 
@@ -540,28 +310,6 @@ void tiling_callback(dt_iop_module_t *self,
   tiling->align = 1;
 }
 
-// false colors from far (0) to near (1), display-referred
-static const float _ramp[5][3] = { { 0.40f, 0.20f, 0.60f }, { 0.16f, 0.47f, 0.93f }, { 0.11f, 0.86f, 0.46f },
-                                   { 0.98f, 0.73f, 0.20f }, { 0.80f, 0.10f, 0.05f } };
-
-static inline void _ramp_color(const float t, float rgb[3])
-{
-  const float u = fminf(fmaxf(t, 0.0f), 1.0f) * 4.0f;
-  const int i = MIN((int)u, 3);
-  const float a = u - i;
-  for(int c = 0; c < 3; c++) rgb[c] = _ramp[i][c] * (1.0f - a) + _ramp[i + 1][c] * a;
-}
-
-// position on the false color ramp: log depth between the far (0) and
-// near (1) ends of the layer range, which spreads distant depths more than
-// inverse depth does
-static inline void _ramp_range(const float inv_near, const float inv_far, float *z_near, float *log_span)
-{
-  *z_near = 1.0f / fmaxf(inv_near, 1e-6f);
-  const float z_far = 1.0f / fmaxf(inv_far, 1e-3f);
-  *log_span = fmaxf(logf(z_far / *z_near), 1e-6f);
-}
-
 static void _mask(const dt_iop_depthfocus_data_t *d, const dt_depthfocus_lens_t *L, const float *depth,
                   const int w, const int h, const float x0, const float y0, const float step, float *mask)
 {
@@ -605,46 +353,6 @@ static _view_t _view(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe)
   return view;
 }
 
-// the depth to render with, or NULL if there is none up to date (logged)
-static _depth_entry_t *_depth_for_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece)
-{
-  dt_iop_depthfocus_global_data_t *gd = self->global_data;
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const dt_imgid_t imgid = pipe->image.id;
-  const gboolean is_export = pipe->type & DT_DEV_PIXELPIPE_EXPORT;
-
-  _depth_entry_t *e = _depth_acquire(gd, imgid);
-  if(is_export)
-  {
-    // an export renders with the depth the darkroom shows, out of date or
-    // not, so that it never differs from what the user saw; only a missing
-    // depth is estimated (with the preference) or skips the module
-    const dt_hash_t hash = _geometry_hash(self->dev, self->iop_order);
-    dt_print(DT_DEBUG_AI, "[depthfocus] image %d: geometry hash %" PRIx64 ", depth %" PRIx64, imgid,
-             (uint64_t)hash, e && e->map ? (uint64_t)e->map->hash : (uint64_t)0);
-    if(!e && dt_conf_get_bool(CONF_ESTIMATE_ON_EXPORT))
-    {
-      const _job_t j = { .gd = gd, .imgid = imgid, .history_end = 0, .iop_order = self->iop_order,
-                         .hash = hash, .model_id = _model_choice() };
-      const gint cancel = 0;
-      dt_depth_map_t *map = _estimate(&j, NULL, &cancel);
-      g_free(j.model_id);
-      if(map)
-      {
-        _depth_replace(gd, imgid, map);
-        e = _depth_acquire(gd, imgid);
-      }
-    }
-    if(!e)
-      dt_print(DT_DEBUG_ALWAYS, "[depthfocus] image %d: no depth, module skipped", imgid);
-    else if(!e->override && e->map->hash != hash)
-      dt_print(DT_DEBUG_ALWAYS,
-               "[depthfocus] image %d: depth out of date (geometry changed since it was estimated),"
-               " rendered with it as in the darkroom", imgid);
-  }
-  return e;
-}
-
 // buffers of one run, on the host
 typedef struct _run_t
 {
@@ -667,11 +375,10 @@ static void _run_free(_run_t *r)
 /* depth on the buffer, refined along the edges of the input (RGBA on the
    host), its blur ellipses and the renderer settings. FALSE if out of
    memory or the focus has no real image (logged) */
-static gboolean _prepare(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const _depth_entry_t *e,
+static gboolean _prepare(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_dev_depth_t *e,
                          const float *const in, const dt_iop_roi_t *const roi_in, _run_t *r)
 {
   const dt_iop_depthfocus_data_t *d = piece->data;
-  dt_iop_depthfocus_global_data_t *gd = self->global_data;
   const dt_depth_map_t *map = e->map;
   const int w = roi_in->width, h = roi_in->height;
   const size_t n = (size_t)w * h;
@@ -692,21 +399,11 @@ static gboolean _prepare(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, c
   r->depth = dt_alloc_align_float(n);
   r->ell = dt_alloc_align_float(3 * n);
   r->sd = dt_alloc_align_float(n);
-  float *conf = dt_alloc_align_float(n);
-  if(!r->depth || !r->ell || !r->sd || !conf)
+  if(!r->depth || !r->ell || !r->sd || !dt_dev_depth_sample(piece, map, in, roi_in, d->edge_refine, r->depth))
   {
-    dt_free_align(conf);
     _run_free(r);
     return FALSE;
   }
-
-  dt_depthfocus_sample_grid(map->depth, map->width, map->height, (float)W, (float)H, r->fx0, r->fy0, step, w,
-                            h, 1, r->depth);
-  dt_depthfocus_sample_grid(map->confidence, map->width, map->height, (float)W, (float)H, r->fx0, r->fy0, step,
-                            w, h, 0, conf);
-  const int radius = (int)lroundf(d->edge_refine * 0.004f * fmaxf(W, H) / step);
-  dt_depthfocus_refine_depth(in, conf, w, h, radius, 1e-3f, r->depth);
-  dt_free_align(conf);
 
   dt_depthfocus_blur_map(&r->L, r->depth, d->depth_scale, w, h, r->fx0, r->fy0, step, r->ell, r->sd);
   for(size_t i = 0; i < n; i++) r->depth[i] *= d->depth_scale;
@@ -715,7 +412,7 @@ static gboolean _prepare(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, c
   R->width = w;
   R->height = h;
   R->layers = d->quality;
-  _layer_range(gd, (_depth_entry_t *)e, d->depth_scale, &R->inv_near, &R->inv_far);
+  dt_dev_depth_range(e, d->depth_scale, &R->inv_near, &R->inv_far);
   R->blades = d->blades;
   R->blade_rotation = d->blade_rotation * M_PI / 180.0f;
   R->cat_eye = d->cat_eye;
@@ -767,13 +464,12 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_depthfocus_global_data_t *gd = self->global_data;
   dt_dev_pixelpipe_t *pipe = piece->pipe;
 
   if(!dt_iop_have_required_input_format(4, self, piece->colors, ivoid, ovoid, roi_in, roi_out))
     return;
 
-  _depth_entry_t *e = _depth_for_pipe(self, piece);
+  dt_dev_depth_t *e = dt_dev_depth_for_pipe(self, piece);
   if(!e)
   {
     dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
@@ -798,12 +494,12 @@ void process(dt_iop_module_t *self,
   if(view == _VIEW_DEPTH)
   {
     float z_near, log_span;
-    _ramp_range(r.R.inv_near, r.R.inv_far, &z_near, &log_span);
+    dt_dev_depth_ramp_range(r.R.inv_near, r.R.inv_far, &z_near, &log_span);
     DT_OMP_FOR()
     for(size_t i = 0; i < n; i++)
     {
       float rgb[3];
-      _ramp_color(1.0f - logf(fmaxf(depth[i], 1e-6f) / z_near) / log_span, rgb);
+      dt_dev_depth_ramp_color(1.0f - logf(fmaxf(depth[i], 1e-6f) / z_near) / log_span, rgb);
       // display-referred ramp to linear, mid gray around 0.18
       for(int c = 0; c < 3; c++) tmp[4 * i + c] = powf(rgb[c], 2.2f);
     }
@@ -839,7 +535,7 @@ void process(dt_iop_module_t *self,
 cleanup:
   _run_free(&r);
   dt_free_align(tmp);
-  _depth_release(gd, e);
+  dt_dev_depth_release(e);
 }
 
 #ifdef HAVE_OPENCL
@@ -913,7 +609,7 @@ int process_cl(dt_iop_module_t *self,
   const size_t origin_out[] = { 0, 0, 0 };
   const size_t region_out[] = { roi_out->width, roi_out->height, 1 };
 
-  _depth_entry_t *e = _depth_for_pipe(self, piece);
+  dt_dev_depth_t *e = dt_dev_depth_for_pipe(self, piece);
   if(!e)
   {
     g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(_mask_id));
@@ -981,7 +677,7 @@ cleanup:
   dt_free_align(in);
   dt_free_align(ell4);
   _run_free(&r);
-  _depth_release(gd, e);
+  dt_dev_depth_release(e);
   return err;
 }
 #endif
@@ -1001,8 +697,6 @@ void reload_defaults(dt_iop_module_t *self)
 void init_global(dt_iop_module_so_t *self)
 {
   dt_iop_depthfocus_global_data_t *gd = g_new0(dt_iop_depthfocus_global_data_t, 1);
-  g_mutex_init(&gd->lock);
-  gd->running = g_hash_table_new(g_direct_hash, g_direct_equal);
   const int program = 55; // depthfocus.cl, from programs.conf
   for(int k = 0; k < DT_DEPTHFOCUS_CL_COUNT; k++)
     gd->kernels[k] = dt_opencl_create_kernel(program, dt_depthfocus_cl_kernel_names[k]);
@@ -1012,229 +706,15 @@ void init_global(dt_iop_module_so_t *self)
 void cleanup_global(dt_iop_module_so_t *self)
 {
   dt_iop_depthfocus_global_data_t *gd = self->data;
-  g_list_free_full(gd->entries, (GDestroyNotify)_entry_free);
-  g_hash_table_destroy(gd->running);
   for(int k = 0; k < DT_DEPTHFOCUS_CL_COUNT; k++) dt_opencl_free_kernel(gd->kernels[k]);
-  g_mutex_clear(&gd->lock);
   g_free(gd);
   self->data = NULL;
-}
-
-/* ---- depth estimation job ---------------------------------------------- */
-
-/* render the module input of the whole image as the models expect it:
-   display-referred sRGB, at the depth grid size. The pipe runs to the end
-   (tone mapping included) with every depthfocus instance and the
-   distortion modules after this one disabled, so its geometry is the
-   module input's. Returns RGBA, or NULL */
-static float *_render_input(const dt_imgid_t imgid, const int32_t history_end, const double iop_order,
-                            int *gw, int *gh, int *full_w, int *full_h, dt_image_t *img)
-{
-  dt_develop_t dev;
-  dt_dev_init(&dev, FALSE);
-  dt_dev_load_image(&dev, imgid);
-  // the database's history may lag behind the darkroom (see object.c)
-  if(history_end > 0 && history_end > dev.history_end) dev.history_end = history_end;
-  *img = dev.image_storage;
-
-  dt_mipmap_buffer_t buf;
-  dt_mipmap_cache_get(&buf, imgid, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
-  float *out = NULL;
-  dt_dev_pixelpipe_t pipe;
-  if(!buf.buf || !buf.width || !buf.height
-     || !dt_dev_pixelpipe_init_export(&pipe, buf.width, buf.height, IMAGEIO_FLOAT, FALSE))
-  {
-    dt_mipmap_cache_release(&buf);
-    dt_dev_cleanup(&dev);
-    return NULL;
-  }
-  // order as the export code: resync, input, nodes, synch
-  // (src/common/ai/restore_raw_linear.c)
-  dt_ioppr_resync_modules_order(&dev);
-  dt_dev_pixelpipe_set_icc(&pipe, DT_COLORSPACE_SRGB, NULL, DT_INTENT_PERCEPTUAL);
-  dt_dev_pixelpipe_set_input(&pipe, &dev, (float *)buf.buf, buf.width, buf.height, buf.iscale);
-  dt_dev_pixelpipe_create_nodes(&pipe, &dev);
-  dt_dev_pixelpipe_synch_all(&pipe, &dev);
-  for(GList *l = pipe.nodes; l; l = g_list_next(l))
-  {
-    dt_dev_pixelpipe_iop_t *piece = l->data;
-    if(dt_iop_module_is(piece->module, "depthfocus")
-       || (piece->module->iop_order > iop_order && (piece->module->operation_tags() & IOP_TAG_DISTORT)))
-      piece->enabled = FALSE;
-  }
-  dt_dev_pixelpipe_get_dimensions(&pipe, &dev, pipe.iwidth, pipe.iheight, &pipe.processed_width,
-                                  &pipe.processed_height);
-  *full_w = pipe.processed_width;
-  *full_h = pipe.processed_height;
-  dt_depth_grid_size(*full_w, *full_h, gw, gh);
-  const double scale = (double)*gw / *full_w;
-  dt_dev_pixelpipe_process_no_gamma(&pipe, &dev, 0, 0, *gw, *gh, scale);
-  if(pipe.backbuf && pipe.backbuf_width == *gw && pipe.backbuf_height == *gh)
-  {
-    const size_t np = (size_t)*gw * *gh * 4;
-    out = dt_alloc_align_float(np);
-    if(out)
-      for(size_t i = 0; i < np; i++) out[i] = CLAMP(((const float *)pipe.backbuf)[i], 0.0f, 1.0f);
-  }
-  else
-    dt_print(DT_DEBUG_ALWAYS, "[depthfocus] rendering the input failed (%dx%d, got %dx%d)", *gw, *gh,
-             pipe.backbuf_width, pipe.backbuf_height);
-  dt_dev_pixelpipe_cleanup(&pipe);
-  dt_mipmap_cache_release(&buf);
-  dt_dev_cleanup(&dev);
-  return out;
-}
-
-static gboolean _cancelled(dt_job_t *job, const gint *cancel)
-{
-  return g_atomic_int_get(cancel) || (job && dt_control_job_get_state(job) == DT_JOB_STATE_CANCELLED);
-}
-
-/* estimate and cache the depth of an image. A cancel (the flag, or the
-   job's progress bar) is checked between the stages: an inference itself
-   cannot be interrupted */
-static dt_depth_map_t *_estimate(const _job_t *j, dt_job_t *job, const gint *cancel)
-{
-  if(job)
-  {
-    dt_control_job_set_progress_message(job, _("depth: rendering image"));
-    dt_control_job_set_progress(job, 0.05);
-  }
-  int gw = 0, gh = 0, W = 0, H = 0;
-  dt_image_t img;
-  float *rgb = _render_input(j->imgid, j->history_end, j->iop_order, &gw, &gh, &W, &H, &img);
-  if(!rgb || _cancelled(job, cancel))
-  {
-    dt_free_align(rgb);
-    return NULL;
-  }
-
-  // the EXIF focal length fixes the metric scale for both model families
-  float f_px_grid = 0.0f;
-  if(img.exif_focal_length > 0.0f && img.exif_crop > 0.0f)
-    f_px_grid = img.exif_focal_length * img.exif_crop * hypot(W, H) / hypot(36.0, 24.0) * gw / W;
-
-  if(job)
-  {
-    dt_control_job_set_progress_message(job, _("depth: loading model"));
-    dt_control_job_set_progress(job, 0.2);
-  }
-  dt_ai_environment_t *env = dt_ai_env_init(NULL);
-  double need_mb = 0.0, free_mb = 0.0;
-  const gboolean fits = env && j->model_id && dt_depth_plan_memory(env, j->model_id, &need_mb, &free_mb);
-  dt_depth_context_t *ctx = fits ? dt_depth_load(env, j->model_id) : NULL;
-  dt_depth_map_t *map = NULL;
-  if(ctx && !_cancelled(job, cancel))
-  {
-    if(job)
-    {
-      dt_control_job_set_progress_message(job, _("depth: estimating (%s)"), dt_depth_model_id(ctx));
-      dt_control_job_set_progress(job, 0.4);
-    }
-    map = dt_depth_estimate(ctx, rgb, gw, gh, 4, f_px_grid, cancel);
-    if(!map && !_cancelled(job, cancel) && dt_ai_env_get_provider(env) != DT_AI_PROVIDER_CPU)
-    {
-      // accelerated inference failed: retry on the CPU, as the object mask
-      dt_print(DT_DEBUG_AI, "[depthfocus] estimation failed, retrying on the CPU");
-      dt_depth_free(ctx);
-      dt_ai_env_set_provider(env, DT_AI_PROVIDER_CPU);
-      ctx = dt_depth_load(env, j->model_id);
-      if(ctx) map = dt_depth_estimate(ctx, rgb, gw, gh, 4, f_px_grid, cancel);
-    }
-  }
-  else if(!env)
-    dt_control_log(_("depth focus: AI features are disabled, enable them in preferences > AI"));
-  else if(!fits && need_mb > 0.0)
-    dt_control_log(_("depth focus: not enough memory for the depth model, %.1f GB needed and %.1f GB free;"
-                     " close other applications or choose a smaller model"),
-                   (need_mb + DT_AI_MEMORY_MARGIN_MB) / 1024.0, free_mb / 1024.0);
-  else if(!ctx && j->model_id)
-    dt_control_log(_("depth focus: cannot load the depth model '%s', start darktable with -d ai for details"),
-                   j->model_id);
-  else if(!ctx)
-    dt_control_log(_("depth focus: no depth model, install one in preferences > AI"));
-  dt_depth_free(ctx);
-  if(env) dt_ai_env_destroy(env);
-  dt_free_align(rgb);
-  if(map && _cancelled(job, cancel))
-  {
-    dt_depth_map_free(map);
-    map = NULL;
-  }
-  if(!map) return NULL;
-
-  map->full_width = W;
-  map->full_height = H;
-  map->hash = j->hash;
-  dt_depth_cache_save(map, j->imgid);
-  return map;
-}
-
-static gboolean _estimate_done_idle(gpointer data);
-
-static int32_t _estimate_job_run(dt_job_t *job)
-{
-  _job_t *j = dt_control_job_get_params(job);
-  const gint cancel = 0;
-  dt_depth_map_t *map = _estimate(j, job, &cancel);
-  if(map)
-  {
-    dt_print(DT_DEBUG_AI, "[depthfocus] image %d: depth %dx%d from %s in %.1f s", j->imgid, map->width,
-             map->height, map->model_id, map->seconds);
-    _depth_replace(j->gd, j->imgid, map);
-  }
-  g_mutex_lock(&j->gd->lock);
-  g_hash_table_remove(j->gd->running, GINT_TO_POINTER(j->imgid));
-  g_mutex_unlock(&j->gd->lock);
-  g_idle_add(_estimate_done_idle, GINT_TO_POINTER(j->imgid));
-  return 0;
-}
-
-static void _start_estimation(dt_iop_module_t *self)
-{
-  dt_iop_depthfocus_global_data_t *gd = self->global_data;
-  const dt_imgid_t imgid = self->dev->image_storage.id;
-  g_mutex_lock(&gd->lock);
-  const gboolean running = g_hash_table_contains(gd->running, GINT_TO_POINTER(imgid));
-  if(!running) g_hash_table_add(gd->running, GINT_TO_POINTER(imgid));
-  g_mutex_unlock(&gd->lock);
-  if(running) return;
-
-  // the job loads the image from the database: write the current edits
-  dt_dev_write_history(self->dev);
-  _job_t *j = g_new0(_job_t, 1);
-  j->gd = gd;
-  j->imgid = imgid;
-  j->history_end = self->dev->history_end;
-  j->iop_order = self->iop_order;
-  j->hash = _geometry_hash(self->dev, self->iop_order);
-  j->model_id = _model_choice();
-  dt_job_t *job = dt_control_job_create(_estimate_job_run, "depth focus: estimate depth");
-  dt_control_job_set_params(job, j, _job_free);
-  dt_control_job_add_progress(job, _("estimating depth"), TRUE);
-  dt_control_add_job(DT_JOB_QUEUE_USER_BG, job);
+  dt_dev_depth_cleanup();
 }
 
 /* ---- GUI ---------------------------------------------------------------- */
 
 static void _update_info(dt_iop_module_t *self);
-
-static gboolean _estimate_done_idle(gpointer data)
-{
-  const dt_imgid_t imgid = GPOINTER_TO_INT(data);
-  dt_develop_t *dev = darktable.develop;
-  if(!dev || !dev->gui_attached || dev->image_storage.id != imgid) return G_SOURCE_REMOVE;
-  for(GList *l = dev->iop; l; l = g_list_next(l))
-  {
-    dt_iop_module_t *m = l->data;
-    if(dt_iop_module_is(m, "depthfocus") && m->gui_data)
-    {
-      _update_info(m);
-      dt_iop_refresh_all(m);
-    }
-  }
-  return G_SOURCE_REMOVE;
-}
 
 static float _focus_to_slider(const float focus_inv)
 {
@@ -1249,18 +729,6 @@ static void _focus_changed(GtkWidget *slider, dt_iop_module_t *self)
   p->focus_inv = m >= FOCUS_MAX_M ? 0.0f : 1.0f / m;
   _update_info(self);
   dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void _estimate_clicked(GtkButton *button, dt_iop_module_t *self)
-{
-  DT_GUARD_GUI_UPDATE();
-  if(!self->enabled)
-  {
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
-  }
-  _start_estimation(self);
-  _update_info(self);
 }
 
 static void _set_pick(dt_iop_module_t *self, const _pick_t pick)
@@ -1304,45 +772,11 @@ static void _view_toggled(GtkToggleButton *button, dt_iop_module_t *self)
   dt_iop_refresh_center(self);
 }
 
-// depth at normalized module coordinates (u, v): median of the 5 x 5 grid
-// cells around it, robust at edges
-static gboolean _depth_at(const dt_depth_map_t *map, const float u, const float v, float *z)
-{
-  const int cx = (int)(u * map->width), cy = (int)(v * map->height);
-  float vals[25];
-  int k = 0;
-  for(int dy = -2; dy <= 2; dy++)
-    for(int dx = -2; dx <= 2; dx++)
-    {
-      const int x = cx + dx, y = cy + dy;
-      if(x >= 0 && y >= 0 && x < map->width && y < map->height) vals[k++] = map->depth[(size_t)y * map->width + x];
-    }
-  if(!k) return FALSE;
-  qsort(vals, k, sizeof(float), _df_cmp_float);
-  *z = vals[k / 2];
-  return *z > 0.0f;
-}
-
-static gboolean _screen_to_module(dt_iop_module_t *self, const float x, const float y, float *u, float *v)
-{
-  float wd, ht;
-  if(!dt_dev_get_preview_size(self->dev, &wd, &ht)) return FALSE;
-  float pts[2] = { x * wd, y * ht };
-  dt_dev_distort_backtransform_plus(self->dev, self->dev->preview_pipe, self->iop_order,
-                                    DT_DEV_TRANSFORM_DIR_FORW_EXCL, pts, 1);
-  const dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(self->dev, self->dev->preview_pipe, self);
-  if(!piece || piece->buf_in.width < 1 || piece->buf_in.height < 1) return FALSE;
-  *u = pts[0] / piece->buf_in.width;
-  *v = pts[1] / piece->buf_in.height;
-  return *u >= 0.0f && *v >= 0.0f && *u <= 1.0f && *v <= 1.0f;
-}
-
 static void _apply_picks(dt_iop_module_t *self)
 {
   dt_iop_depthfocus_gui_data_t *g = self->gui_data;
   dt_iop_depthfocus_params_t *p = self->params;
-  dt_iop_depthfocus_global_data_t *gd = self->global_data;
-  _depth_entry_t *e = _depth_acquire(gd, self->dev->image_storage.id);
+  dt_dev_depth_t *e = dt_dev_depth_acquire(self->dev->image_storage.id);
   if(!e)
   {
     dt_control_log(_("depth focus: estimate the depth first"));
@@ -1359,7 +793,7 @@ static void _apply_picks(dt_iop_module_t *self)
   for(int k = 0; k < g->npoints && ok; k++)
   {
     float z;
-    ok = _depth_at(map, g->points[k][0], g->points[k][1], &z);
+    ok = dt_dev_depth_at(map, g->points[k][0], g->points[k][1], &z);
     if(ok) dt_depthfocus_backproject(&L, g->points[k][0] * W, g->points[k][1] * H, z * p->depth_scale, P[k]);
   }
 
@@ -1396,7 +830,7 @@ static void _apply_picks(dt_iop_module_t *self)
                                                           : _("depth focus: no lens orientation focuses on this plane"));
     _set_pick(self, _PICK_NONE);
   }
-  _depth_release(gd, e);
+  dt_dev_depth_release(e);
   if(!changed) return;
 
   ++darktable.gui->reset;
@@ -1426,7 +860,7 @@ int button_pressed(dt_iop_module_t *self,
   }
   if(which != GDK_BUTTON_PRIMARY || type == GDK_2BUTTON_PRESS) return 1;
   float u, v;
-  if(!_screen_to_module(self, x, y, &u, &v) || g->npoints >= 3) return 1;
+  if(!dt_dev_depth_screen_to_module(self, x, y, &u, &v) || g->npoints >= 3) return 1;
   g->points[g->npoints][0] = u;
   g->points[g->npoints][1] = v;
   g->npoints++;
@@ -1475,78 +909,24 @@ void gui_post_expose(dt_iop_module_t *self,
   // darkroom clips to the image, and the image spans wd x ht here
   if(g->view_mode == _VIEW_DEPTH)
   {
-    dt_iop_depthfocus_global_data_t *gd = self->global_data;
     const dt_iop_depthfocus_params_t *p = self->params;
-    _depth_entry_t *e = _depth_acquire(gd, self->dev->image_storage.id);
+    dt_dev_depth_t *e = dt_dev_depth_acquire(self->dev->image_storage.id);
     if(!e) return;
-    float inv_near, inv_far, z_near, log_span;
-    _layer_range(gd, e, p->depth_scale, &inv_near, &inv_far);
-    _depth_release(gd, e);
-    _ramp_range(inv_near, inv_far, &z_near, &log_span);
-
-    const double u = 1.0 / zoom_scale;
-    const double bw = DT_PIXEL_APPLY_DPI(16.0) * u, bh = DT_PIXEL_APPLY_DPI(200.0) * u;
-    const double x0 = DT_PIXEL_APPLY_DPI(16.0) * u, y0 = DT_PIXEL_APPLY_DPI(16.0) * u;
-    for(int i = 0; i < 100; i++)
-    {
-      float rgb[3];
-      _ramp_color(1.0f - i / 99.0f, rgb);   // near at the top
-      cairo_set_source_rgb(cr, rgb[0], rgb[1], rgb[2]);
-      cairo_rectangle(cr, x0, y0 + bh * i / 100.0, bw, bh / 100.0 + u);
-      cairo_fill(cr);
-    }
-    cairo_set_font_size(cr, DT_PIXEL_APPLY_DPI(12.0) * u);
-    for(int k = 0; k <= 4; k++)
-    {
-      char text[32];
-      snprintf(text, sizeof(text), "%.3g m", z_near * expf(log_span * k / 4.0f));
-      const double tx = x0 + bw + DT_PIXEL_APPLY_DPI(5.0) * u;
-      const double ty = y0 + bh * k / 4.0 + DT_PIXEL_APPLY_DPI(4.0) * u;
-      cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-      cairo_move_to(cr, tx + u, ty + u);
-      cairo_show_text(cr, text);
-      cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-      cairo_move_to(cr, tx, ty);
-      cairo_show_text(cr, text);
-    }
+    float inv_near, inv_far;
+    dt_dev_depth_range(e, p->depth_scale, &inv_near, &inv_far);
+    dt_dev_depth_release(e);
+    dt_dev_depth_draw_legend(cr, inv_near, inv_far, zoom_scale);
   }
 }
 
 static void _update_info(dt_iop_module_t *self)
 {
   dt_iop_depthfocus_gui_data_t *g = self->gui_data;
-  dt_iop_depthfocus_global_data_t *gd = self->global_data;
   const dt_iop_depthfocus_params_t *p = self->params;
   if(!g) return;
-  const dt_imgid_t imgid = self->dev->image_storage.id;
+  dt_dev_depth_gui_update(&g->depth);
 
-  g_mutex_lock(&gd->lock);
-  const gboolean running = g_hash_table_contains(gd->running, GINT_TO_POINTER(imgid));
-  g_mutex_unlock(&gd->lock);
-
-  _depth_entry_t *e = _depth_acquire(gd, imgid);
-  gchar *status;
-  if(running)
-    status = g_strdup(_("estimating depth..."));
-  else if(!e)
-    status = g_strdup(_("no depth: press estimate depth"));
-  else if(e->override)
-    status = g_strdup(_("depth from DT_DEPTHFOCUS_DEPTH"));
-  else
-  {
-    const gboolean stale = e->map->hash != _geometry_hash(self->dev, self->iop_order);
-    char *chosen = _model_choice();
-    const gboolean other = chosen && strcmp(chosen, e->map->model_id);
-    g_free(chosen);
-    status = g_strdup_printf(_("%s, %.1f s%s%s"), e->map->model_id, e->map->seconds,
-                             stale ? _("\ndepth out of date (geometry changed): recompute") : "",
-                             other ? _("\nrecompute to use the selected model") : "");
-  }
-  gtk_label_set_text(GTK_LABEL(g->status), status);
-  g_free(status);
-  gtk_button_set_label(GTK_BUTTON(g->estimate), e ? _("recompute depth") : _("estimate depth"));
-  gtk_widget_set_sensitive(g->estimate, !running);
-
+  dt_dev_depth_t *e = dt_dev_depth_acquire(self->dev->image_storage.id);
   gchar *info = NULL;
   if(e)
   {
@@ -1584,7 +964,7 @@ static void _update_info(dt_iop_module_t *self)
   }
   gtk_label_set_text(GTK_LABEL(g->info), info ? info : "");
   g_free(info);
-  _depth_release(gd, e);
+  dt_dev_depth_release(e);
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -1598,48 +978,13 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   _update_info(self);
 }
 
-// list the installed depth models; models can be installed or removed in
-// preferences while the module is open
-static void _models_populate(dt_iop_module_t *self)
-{
-  dt_iop_depthfocus_gui_data_t *g = self->gui_data;
-  GList *ids = dt_depth_models();
-  char *chosen = _model_choice();
-  ++darktable.gui->reset;
-  dt_bauhaus_combobox_clear(g->model);
-  int pos = 0, sel = 0;
-  for(GList *l = ids; l; l = g_list_next(l), pos++)
-  {
-    dt_ai_model_t *m = dt_ai_models_get_by_id(l->data);
-    dt_bauhaus_combobox_add_full(g->model, m && m->name ? m->name : l->data, DT_BAUHAUS_COMBOBOX_ALIGN_LEFT,
-                                 g_strdup(l->data), g_free, TRUE);
-    dt_ai_model_free(m);
-    if(!g_strcmp0(l->data, chosen)) sel = pos;
-  }
-  if(!ids) dt_bauhaus_combobox_add_full(g->model, _("none installed"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT,
-                                        NULL, NULL, FALSE);
-  dt_bauhaus_combobox_set(g->model, sel);
-  gtk_widget_set_sensitive(g->model, ids != NULL);
-  --darktable.gui->reset;
-  g_free(chosen);
-  g_list_free_full(ids, g_free);
-}
-
-static void _model_changed(GtkWidget *widget, dt_iop_module_t *self)
-{
-  if(darktable.gui->reset) return;
-  const char *id = dt_bauhaus_combobox_get_data(widget);
-  if(id) dt_conf_set_string(CONF_MODEL, id);
-  _update_info(self);
-}
-
 void gui_update(dt_iop_module_t *self)
 {
   dt_iop_depthfocus_gui_data_t *g = self->gui_data;
   const dt_iop_depthfocus_params_t *p = self->params;
   dt_bauhaus_slider_set(g->focus, _focus_to_slider(p->focus_inv));
   g->npoints = 0;
-  _models_populate(self);
+  dt_dev_depth_gui_list_models(&g->depth);
   gui_changed(self, NULL, NULL);
 }
 
@@ -1655,20 +1000,9 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
   if(!in && g->pick != _PICK_NONE) _set_pick(self, _PICK_NONE);
   if(in)
   {
-    _models_populate(self);
+    dt_dev_depth_gui_list_models(&g->depth);
     _update_info(self);
   }
-}
-
-// a multi-line label that wraps to the panel width (as imageop.c:3279);
-// dt_ui_label_new() ellipsizes, which does not combine with wrapping
-static GtkWidget *_wrapping_label(void)
-{
-  GtkWidget *label = gtk_label_new("");
-  gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
-  gtk_label_set_max_width_chars(GTK_LABEL(label), 0);
-  gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
-  return label;
 }
 
 void gui_init(dt_iop_module_t *self)
@@ -1676,19 +1010,7 @@ void gui_init(dt_iop_module_t *self)
   dt_iop_depthfocus_gui_data_t *g = IOP_GUI_ALLOC(depthfocus);
   self->widget = dt_gui_vbox();
 
-  // depth
-  g->model = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(g->model, NULL, N_("depth model"));
-  gtk_widget_set_tooltip_text(g->model, _("the model the next depth estimation uses, for every image.\n"
-                                          "install models in preferences > AI"));
-  g_signal_connect(G_OBJECT(g->model), "value-changed", G_CALLBACK(_model_changed), self);
-  dt_gui_box_add(self->widget, g->model);
-  g->estimate = dt_iop_button_new(self, N_("estimate depth"), G_CALLBACK(_estimate_clicked), FALSE, 0, 0,
-                                  NULL, 0, self->widget);
-  gtk_widget_set_tooltip_text(g->estimate, _("estimate the depth of the whole image with the selected\n"
-                                             "depth model; runs in the background"));
-  g->status = _wrapping_label();
-  dt_gui_box_add(self->widget, g->status);
+  dt_dev_depth_gui_init(self, &g->depth);
 
   // view
   static const char *view_labels[3] = { N_("image"), N_("depth map"), N_("in focus") };
@@ -1825,7 +1147,7 @@ void gui_init(dt_iop_module_t *self)
 
   // information
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "information")));
-  g->info = _wrapping_label();
+  g->info = dt_dev_depth_wrapping_label();
   dt_gui_box_add(self->widget, g->info);
 
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_HISTORY_CHANGE, _history_changed);

@@ -8,7 +8,8 @@ This directory holds the tools, tests and notes; the module itself is
 
 | file | contents |
 |---|---|
-| `src/iop/depthfocus.c` | the processing module (GUI, pixelpipe, depth job and cache) |
+| `src/iop/depthfocus.c` | the processing module (GUI, pixelpipe) |
+| `src/develop/depth_map.{c,h}` | the depth map of an image for the modules that use one: estimation job, cache, model choice |
 | `src/iop/depthfocus_core.h` | optics and renderer, plain C99, shared with the tools |
 | `src/iop/depthfocus_cl.h` | host side of the OpenCL renderer, shared with `test_cl.c` |
 | `data/kernels/depthfocus.cl` | OpenCL kernels |
@@ -400,7 +401,7 @@ Each is explained in its commit message.
 
 | file | change |
 |---|---|
-| `src/CMakeLists.txt` | builds `common/ai/depth.c` with USE_AI |
+| `src/CMakeLists.txt` | builds `common/ai/depth.c` and `develop/depth_map.c` with USE_AI |
 | `src/iop/CMakeLists.txt` | builds the module only with USE_AI |
 | `src/common/iop_order.c` | places the module between toneequal and crop in all order lists |
 | `data/darktableconfig.xml.in` | the estimate-on-export preference |

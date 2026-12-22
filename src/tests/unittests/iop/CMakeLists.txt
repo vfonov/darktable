@@ -30,6 +30,12 @@ add_cmocka_test(test_c2g
                 SOURCES test_c2g.c
                 LINK_LIBRARIES lib_darktable cmocka)
 
+if(USE_AI)
+    add_cmocka_test(test_depthmask
+                    SOURCES test_depthmask.c
+                    LINK_LIBRARIES lib_darktable cmocka)
+endif()
+
 # Windows: libs have to be copied next to the executable
 if(WIN32)
     _copy_required_library(test_filmicrgb lib_darktable)
@@ -38,4 +44,7 @@ if(WIN32)
     _copy_required_library(test_colorin_rgb lib_darktable)
     _copy_required_library(test_rawdenoise lib_darktable)
     _copy_required_library(test_c2g lib_darktable)
+    if(USE_AI)
+        _copy_required_library(test_depthmask lib_darktable)
+    endif()
 endif(WIN32)

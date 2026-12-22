@@ -49,7 +49,7 @@ static GHashTable *_running = NULL;    // image ids with an estimation job
 // the modules that use a depth map
 static gboolean _uses_depth(const dt_iop_module_t *module)
 {
-  return dt_iop_module_is(module, "depthfocus");
+  return dt_iop_module_is(module, "depthfocus") || dt_iop_module_is(module, "depthmask");
 }
 
 // geometry of a module's input: the enabled distortion modules before it

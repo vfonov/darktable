@@ -9,6 +9,7 @@ This directory holds the tools, tests and notes; the module itself is
 | file | contents |
 |---|---|
 | `src/iop/depthfocus.c` | the processing module (GUI, pixelpipe) |
+| `src/iop/depthmask.c` | the depth mask module: a raster mask of a distance range |
 | `src/develop/depth_map.{c,h}` | the depth map of an image for the modules that use one: estimation job, cache, model choice |
 | `src/iop/depthfocus_core.h` | optics and renderer, plain C99, shared with the tools |
 | `src/iop/depthfocus_cl.h` | host side of the OpenCL renderer, shared with `test_cl.c` |
@@ -20,11 +21,11 @@ start with `tools/depthfocus`.
 
 ## Build
 
-The module needs darktable's AI backend and is only built with it:
+Both modules need darktable's AI backend and are only built with it:
 
     ./build.sh --enable-ai            # or cmake -DUSE_AI=ON ...
 
-OpenCL is optional; without it the module runs on the CPU. After changing
+OpenCL is optional; without it they run on the CPU. After changing
 `data/kernels/depthfocus.cl` or `programs.conf`, run cmake's configure step
 again (`cmake <build dir>`): kernel files are copied into the build tree at
 configure time only.
@@ -127,10 +128,34 @@ distance and plane angle.
 Exports use the cached depth, also when it is out of date, so that they
 match the darkroom; they log `[depthfocus] image N: depth out of date
 (geometry changed since it was estimated), rendered with it as in the
-darkroom`. With no depth at all the module leaves the image unchanged and
-logs `[depthfocus] image N: no depth, module skipped`, unless the
+darkroom`. With no depth at all depthfocus leaves the image unchanged,
+depth mask gives an empty mask, and
+`[depthfocus] image N: no depth, module skipped` is logged, unless the
 preference `plugins/darkroom/depthfocus/estimate_on_export` (darkroom >
 modules, default off) is set; then the export estimates it first.
+
+### The depth mask module
+
+"depth mask" leaves the image unchanged and only publishes a raster mask of
+a distance range, for the modules after it. It uses the same depth map as
+depthfocus: the depth is estimated once per image, from either module. Pick
+the mask in the other module under blending > raster mask.
+
+- **near and far distance:** the mask covers what lies between them. A near
+  distance of 0 or a far distance at the maximum (1000 m, infinity) leaves
+  that end open.
+- **near and far fade:** the width of each transition in stops (1 EV is a
+  factor of two in distance), centered on the distance, where the opacity
+  is 50%. 0 makes a hard edge.
+- **edge refinement** and **depth scale** as in depthfocus.
+
+The module sits right before exposure, so that exposure and all later
+modules can use the mask; white balance, denoise and lens correction cannot.
+In the legacy module order (edits from before darktable 3.0) exposure runs
+before the geometry modules and the depth mask after them: there exposure
+cannot use the mask either. Several instances give several masks. The module
+is not tiled, so it needs memory for the whole image while a mask is in use.
+Without a depth map the mask is empty and the masked module has no effect.
 
 ### Where the depth is stored
 
@@ -182,7 +207,7 @@ onnxruntime (`onnxruntime-gpu` for CUDA).
 | models | `tools/depthfocus/run_depth_models.py --raws DIR`, then `tools/depthfocus/compare_depth.py` | depth maps, focal length vs EXIF, time and memory, reduced precision, z-depth vs ray distance, plane fits; `report/depth/index.html` |
 | AI task | `tools/depthfocus/build_test_depth_task.sh`, then `test_depth_task` (usage in `test_depth_task.c`) | darktable's `depth` task against `depth_infer.py`, disk cache round trip |
 | darktable | `tools/depthfocus/sheets.py --raws DIR` | contact sheets, cache hit, out-of-date detection, preview vs export; `report/sheets/index.html` |
-| raster mask | `tools/depthfocus/test_mask.py [--opencl]` | exports with a later module masked by the depth mask, against the mask computed from the synthetic depth |
+| raster mask | `tools/depthfocus/test_mask.py [--opencl]` | exports with a later module masked by the mask of depthfocus or depthmask, against the mask computed from the synthetic depth: crop, rotation, several instances, module orders, no depth |
 | OpenCL | build `test_cl` (line in `test_cl.c`), then `test_cl --image IN.tif --depth D.pfm --mode render --platform nvidia` | the OpenCL renderer against the CPU, any platform |
 
 `run_depth_models.py` reads full-size display-referred images from
@@ -216,7 +241,7 @@ outside darktable; its header documents the pre- and post-processing.
   written and the geometry hash; `-d perf` the module time; `-d opencl`
   the kernel times and OpenCL fallbacks.
 
-### Debug and test switches of the module
+### Debug and test switches of the modules
 
 - `DT_DEPTHFOCUS_DEPTH=depth.pfm` replaces the estimated depth of every
   image with a z-depth grid in meters (single-channel PFM, any size; it is
@@ -231,7 +256,7 @@ outside darktable; its header documents the pre- and post-processing.
   the optical axis) and a confidence in (0, 1] on a depth grid whose long
   side is at most 1536 px, plus the focal length in pixels. The model sees
   the module input of the whole image, rendered display-referred at the
-  grid size with every depthfocus instance and the distortion modules
+  grid size with every depthfocus and depthmask instance and the distortion modules
   after this one disabled.
 - **Depth Pro.** The ONNX graph contains Apple's post-processing (depth =
   f_px / (w C) from the canonical inverse depth C). A user or EXIF focal
@@ -402,8 +427,9 @@ Each is explained in its commit message.
 | file | change |
 |---|---|
 | `src/CMakeLists.txt` | builds `common/ai/depth.c` and `develop/depth_map.c` with USE_AI |
-| `src/iop/CMakeLists.txt` | builds the module only with USE_AI |
-| `src/common/iop_order.c` | places the module between toneequal and crop in all order lists |
+| `src/iop/CMakeLists.txt` | builds the modules only with USE_AI |
+| `src/common/iop_order.c` | places depthfocus between toneequal and crop in all order lists; depthmask before exposure, in the legacy order before toneequal |
+| `src/libs/modulegroups.c` | lists depthmask next to the external raster module |
 | `data/darktableconfig.xml.in` | the estimate-on-export preference |
 | `data/kernels/programs.conf` | registers `depthfocus.cl` as program 55 |
 | `src/ai/backend_onnx.c` | the CUDA check below |

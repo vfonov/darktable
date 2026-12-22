@@ -1805,8 +1805,8 @@
     <name>plugins/darkroom/depthfocus/estimate_on_export</name>
     <type>bool</type>
     <default>false</default>
-    <shortdescription>depth focus: estimate depth on export if missing</shortdescription>
-    <longdescription>when an image with the depth focus module is exported without a depth map, estimate the depth first. otherwise the module leaves the image unchanged and logs a warning. an out-of-date depth map is used as in the darkroom. estimating the depth can take minutes without a GPU.</longdescription>
+    <shortdescription>depth focus, depth mask: estimate depth on export if missing</shortdescription>
+    <longdescription>when an image with the depth focus or depth mask module is exported without a depth map, estimate the depth first. otherwise depth focus leaves the image unchanged, depth mask gives an empty mask, and a warning is logged. an out-of-date depth map is used as in the darkroom. estimating the depth can take minutes without a GPU.</longdescription>
   </dtconfig>
   <dtconfig prefs="darkroom" section="modules">
     <name>plugins/darkroom/deblur/compute_on_export</name>

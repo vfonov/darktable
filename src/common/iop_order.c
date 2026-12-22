@@ -105,6 +105,7 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {20.0f }, "flip", 0},
   { {20.5f }, "enlargecanvas", 0},
   { {21.0f }, "clipping", 0},
+  { {21.2f }, "depthmask", 0},      // after the geometry modules, as the depth map covers their output
   { {21.5f }, "toneequal", 0},
   { {21.6f }, "depthfocus", 0},
   { {21.7f }, "crop", 0},
@@ -214,6 +215,7 @@ const dt_iop_order_entry_t v30_order[] = {
   { {18.0f }, "liquify", 0},
   { {19.0f }, "spots", 0},
   { {20.0f }, "retouch", 0},
+  { {20.5f }, "depthmask", 0},       // before exposure, which can then use its mask
   { {21.0f }, "exposure", 0},
   { {22.0f }, "mask_manager", 0},
   { {23.0f }, "tonemap", 0},
@@ -341,6 +343,7 @@ const dt_iop_order_entry_t v50_order[] = {
   { {18.0f }, "liquify", 0},
   { {19.0f }, "spots", 0},
   { {20.0f }, "retouch", 0},
+  { {20.5f }, "depthmask", 0},       // before exposure, which can then use its mask
   { {21.0f }, "exposure", 0},
   { {22.0f }, "mask_manager", 0},
   { {23.0f }, "tonemap", 0},
@@ -470,6 +473,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 28.0f }, "liquify", 0},
   { { 28.0f }, "spots", 0},
   { { 28.0f }, "retouch", 0},
+  { { 28.0f }, "depthmask", 0},       // before exposure, which can then use its mask
   { { 28.0f }, "exposure", 0},
   { { 28.0f }, "mask_manager", 0},
   { { 28.0f }, "tonemap", 0},
@@ -599,6 +603,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 28.0f }, "liquify", 0},
   { { 28.0f }, "spots", 0},
   { { 28.0f }, "retouch", 0},
+  { { 28.0f }, "depthmask", 0},       // before exposure, which can then use its mask
   { { 28.0f }, "exposure", 0},
   { { 28.0f }, "mask_manager", 0},
   { { 28.0f }, "tonemap", 0},
@@ -710,6 +715,19 @@ static void *_dup_iop_order_entry(const void *src, gpointer data);
 static int _count_entries_operation(GList *e_list, const char *operation);
 
 
+static gboolean _comes_before(const GList *iop_order_list,
+                              const char *first,
+                              const char *second)
+{
+  for(const GList *l = iop_order_list; l; l = g_list_next(l))
+  {
+    const dt_iop_order_entry_t *const restrict entry = l->data;
+    if(!strcmp(entry->operation, first)) return TRUE;
+    if(!strcmp(entry->operation, second)) return FALSE;
+  }
+  return FALSE;
+}
+
 static GList *_insert_before_after(GList *iop_order_list,
                                    const char *module,
                                    const char *new_module,
@@ -787,6 +805,11 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   _insert_before_after(iop_order_list, "colisa", "c2g", TRUE);
   _insert_before_after(iop_order_list, "crop", "depthfocus", TRUE);
   _insert_before_after(iop_order_list, "demosaicscale", "deblur", FALSE);
+  // the depth map covers the output of the geometry modules, which lists made
+  // from the legacy order have after exposure
+  _insert_before_after(iop_order_list,
+                       _comes_before(iop_order_list, "clipping", "exposure") ? "exposure" : "toneequal",
+                       "depthmask", TRUE);
 }
 
 static dt_iop_order_t _ioppr_get_default_iop_order_version(const dt_imgid_t imgid)

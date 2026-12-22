@@ -187,6 +187,7 @@ add_iop(c2g "c2g.c")
 
 if(USE_AI)
   add_iop(depthfocus "depthfocus.c")
+  add_iop(depthmask "depthmask.c")
   add_iop(deblur "deblur.c")
 endif(USE_AI)
 

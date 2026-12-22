@@ -147,7 +147,11 @@ the mask in the other module under blending > raster mask.
 - **near and far fade:** the width of each transition in stops (1 EV is a
   factor of two in distance), centered on the distance, where the opacity
   is 50%. 0 makes a hard edge.
+- **pick near** and **pick far:** click on the image to set that distance to
+  the depth there; right-click to stop.
 - **edge refinement** and **depth scale** as in depthfocus.
+- **views** (darkroom only): image, depth map with a distance legend, and the
+  mask.
 
 The module sits right before exposure, so that exposure and all later
 modules can use the mask; white balance, denoise and lens correction cannot.

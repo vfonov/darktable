@@ -18,7 +18,7 @@
 #
 # MODEL (tools/depthfocus/install_model.sh):
 #   depthpro[-fp16]                downloaded to DEPTHPRO_SRC if missing
-#   unidepth-{s,b,l}[-fp16|-int8]  from UNIDEPTH_SRC
+#   unidepth-{s,b,l}[-fp16]        from UNIDEPTH_SRC
 # choose the model in the depth focus module.
 #
 # environment (defaults relative to the top of the source tree):
@@ -59,9 +59,9 @@ done
 model_id() {
   case "$1" in
     depthpro|depthpro-fp16) echo "depth-$1" ;;
-    unidepth-[sbl]|unidepth-[sbl]-fp16|unidepth-[sbl]-int8)
+    unidepth-[sbl]|unidepth-[sbl]-fp16)
       local size=${1#unidepth-} label prec=
-      case $size in *-fp16) prec=-fp16 ;; *-int8) prec=-int8 ;; esac
+      case $size in *-fp16) prec=-fp16 ;; esac
       case ${size%%-*} in s) label=small ;; b) label=base ;; l) label=large ;; esac
       echo "depth-unidepth-v2-$label$prec" ;;
     *) echo "" ;;
@@ -76,7 +76,7 @@ source_size() {
     depthpro-fp16) files=("$DEPTHPRO_SRC/onnx/model_fp16.onnx") ;;
     unidepth-*)
       local size=${1#unidepth-} prec=fp32
-      case $size in *-fp16) prec=fp16 ;; *-int8) prec=int8 ;; esac
+      case $size in *-fp16) prec=fp16 ;; esac
       local d="$UNIDEPTH_SRC/vit${size%%-*}"
       files=("$d/image_dyn_$prec" "$d/cam_dyn_$prec") ;;
   esac
@@ -89,9 +89,9 @@ source_size() {
 if [ ${#models[@]} -eq 0 ]; then
   echo "models (installed means present in $DIR):"
   for name in depthpro depthpro-fp16 \
-              unidepth-s unidepth-s-fp16 unidepth-s-int8 \
-              unidepth-b unidepth-b-fp16 unidepth-b-int8 \
-              unidepth-l unidepth-l-fp16 unidepth-l-int8; do
+              unidepth-s unidepth-s-fp16 \
+              unidepth-b unidepth-b-fp16 \
+              unidepth-l unidepth-l-fp16; do
     id=$(model_id "$name")
     size=$(source_size "$name")
     if [ -z "$size" ]; then

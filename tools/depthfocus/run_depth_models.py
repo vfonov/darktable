@@ -23,7 +23,7 @@ OUT = os.path.join(HERE, "work", "depth")
 
 CONFIGS = {
     "cuda": [
-        ("depthpro", "fp32", []), ("depthpro", "fp32", ["--fpx", "exif"]), ("depthpro", "fp16", []), ("depthpro", "q4", []),
+        ("depthpro", "fp32", []), ("depthpro", "fp32", ["--fpx", "exif"]), ("depthpro", "fp16", []),
         ("unidepth-s", "fp32", []), ("unidepth-b", "fp32", []), ("unidepth-l", "fp32", []),
         ("unidepth-l", "fp32", ["--fpx", "exif"]),
     ],
@@ -33,7 +33,7 @@ CONFIGS = {
     # slow on the CPU (Depth Pro fp32 about 50 s, UniDepth-L fp16 18 s per
     # image); only run with --only cpu-slow
     "cpu-slow": [
-        ("depthpro", "fp32", []), ("depthpro", "fp16", []), ("depthpro", "q4", []),
+        ("depthpro", "fp32", []), ("depthpro", "fp16", []),
         ("unidepth-l", "fp16", []),
     ],
 }

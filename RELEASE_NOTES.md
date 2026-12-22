@@ -545,6 +545,12 @@ changes (where available).
   preferences. They come from Hugging Face, and darktable shows their
   source, size and license before downloading.
 
+- New "depth mask" module, in builds with AI. It turns the estimated
+  depth of the image into a soft-edged mask of a distance range,
+  which exposure, bloom and all other modules after it can use as a
+  raster mask. The distances can be picked on the image, and the depth
+  map and the mask can be shown in the darkroom.
+
 - Added a preference to disable automatic AI model update checks,
   with a manual check button for when it is off.
 

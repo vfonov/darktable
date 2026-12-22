@@ -285,6 +285,17 @@ void modify_roi_in(dt_iop_module_t *self,
   roi_in->height = MAX(1, y1 - y0);
 }
 
+void distort_mask(dt_iop_module_t *self,
+                  dt_dev_pixelpipe_iop_t *piece,
+                  const float *const in,
+                  float *const out,
+                  const dt_iop_roi_t *const roi_in,
+                  const dt_iop_roi_t *const roi_out)
+{
+  // modify_roi_in() only adds a margin
+  dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+}
+
 void tiling_callback(dt_iop_module_t *self,
                      dt_dev_pixelpipe_iop_t *piece,
                      const dt_iop_roi_t *roi_in,
